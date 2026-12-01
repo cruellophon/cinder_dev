@@ -8,12 +8,12 @@ fi
 
 BIN_PATH="$1"
 OUT_DIR="$2"
-RAW_VERSION="${3:-0.6.0}"
+RAW_VERSION="${3:-0.10.0}"
 CLEAN_VERSION="${RAW_VERSION#v}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-SVG_SRC="$REPO_ROOT/bins/bumbo-app/ui/cinder-icon.svg"
+SVG_SRC="$REPO_ROOT/bins/cinder-app/ui/cinder-icon.svg"
 
 if [ ! -f "$BIN_PATH" ]; then
   echo "Binary not found: $BIN_PATH" >&2

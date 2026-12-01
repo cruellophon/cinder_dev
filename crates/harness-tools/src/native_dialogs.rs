@@ -384,9 +384,9 @@ pub fn pick_folder(title: &str) -> anyhow::Result<Option<String>> {
     {
         let title_owned = title.to_string();
         let handle = std::thread::spawn(move || win32::pick_folder(&title_owned));
-        return handle
+        handle
             .join()
-            .map_err(|_| anyhow::anyhow!("Folder picker UI thread panicked"))?;
+            .map_err(|_| anyhow::anyhow!("Folder picker UI thread panicked"))?
     }
     #[cfg(target_os = "macos")]
     {
@@ -398,7 +398,7 @@ pub fn pick_folder(title: &str) -> anyhow::Result<Option<String>> {
             ])
             .output()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Ok(if s.is_empty() { None } else { Some(s) });
+        Ok(if s.is_empty() { None } else { Some(s) })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -412,7 +412,7 @@ pub fn pick_folder(title: &str) -> anyhow::Result<Option<String>> {
                 .output()?,
         };
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Ok(if s.is_empty() { None } else { Some(s) });
+        Ok(if s.is_empty() { None } else { Some(s) })
     }
 }
 
@@ -422,9 +422,9 @@ pub fn pick_files(title: &str) -> anyhow::Result<Vec<String>> {
     {
         let title_owned = title.to_string();
         let handle = std::thread::spawn(move || win32::pick_files(&title_owned));
-        return handle
+        handle
             .join()
-            .map_err(|_| anyhow::anyhow!("File picker UI thread panicked"))?;
+            .map_err(|_| anyhow::anyhow!("File picker UI thread panicked"))?
     }
     #[cfg(target_os = "macos")]
     {
@@ -441,12 +441,12 @@ pub fn pick_files(title: &str) -> anyhow::Result<Vec<String>> {
             .args(["-e", &script])
             .output()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        return Ok(text
+        Ok(text
             .lines()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .collect());
+            .collect())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -456,7 +456,7 @@ pub fn pick_files(title: &str) -> anyhow::Result<Vec<String>> {
         {
             Ok(out) => {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return Ok(if s.is_empty() {
+                Ok(if s.is_empty() {
                     Vec::new()
                 } else {
                     s.split('|')
@@ -464,7 +464,7 @@ pub fn pick_files(title: &str) -> anyhow::Result<Vec<String>> {
                         .filter(|x| !x.is_empty())
                         .map(str::to_string)
                         .collect()
-                });
+                })
             }
             Err(_) => {
                 let out = std::process::Command::new("kdialog")
@@ -478,12 +478,12 @@ pub fn pick_files(title: &str) -> anyhow::Result<Vec<String>> {
                     ])
                     .output()?;
                 let text = String::from_utf8_lossy(&out.stdout);
-                return Ok(text
+                Ok(text
                     .lines()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .collect());
+                    .collect())
             }
         }
     }
@@ -501,14 +501,14 @@ pub fn reveal_in_file_manager(path: &Path) -> anyhow::Result<()> {
             cmd.arg(format!("/select,{clean}"));
         }
         cmd.spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
             .args(["-R", &path.to_string_lossy()])
             .spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -518,7 +518,7 @@ pub fn reveal_in_file_manager(path: &Path) -> anyhow::Result<()> {
             path.parent().unwrap_or(path)
         };
         std::process::Command::new("xdg-open").arg(target).spawn()?;
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -563,9 +563,9 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> anyhow::Result<Optio
         let title_owned = title.to_string();
         let name_owned = suggested_name.to_string();
         let handle = std::thread::spawn(move || win32::pick_save_file(&title_owned, &name_owned));
-        return handle
+        handle
             .join()
-            .map_err(|_| anyhow::anyhow!("Save dialog UI thread panicked"))?;
+            .map_err(|_| anyhow::anyhow!("Save dialog UI thread panicked"))?
     }
     #[cfg(target_os = "macos")]
     {
@@ -578,7 +578,7 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> anyhow::Result<Optio
             .args(["-e", &script])
             .output()?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Ok(if s.is_empty() { None } else { Some(s) });
+        Ok(if s.is_empty() { None } else { Some(s) })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -598,7 +598,7 @@ pub fn pick_save_file(title: &str, suggested_name: &str) -> anyhow::Result<Optio
                 .output()?,
         };
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Ok(if s.is_empty() { None } else { Some(s) });
+        Ok(if s.is_empty() { None } else { Some(s) })
     }
 }
 
@@ -648,17 +648,17 @@ pub fn open_with_system_default(path: &Path) -> anyhow::Result<()> {
         if rc <= 32 {
             anyhow::bail!("Windows ShellExecuteW could not open file (code {rc})");
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open").arg(path).spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -699,17 +699,17 @@ pub fn open_url_safely(raw_url: &str) -> anyhow::Result<()> {
         if rc <= 32 {
             anyhow::bail!("Windows ShellExecuteW could not open URL (code {rc})");
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open").arg(clean).spawn()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open").arg(clean).spawn()?;
-        return Ok(());
+        Ok(())
     }
 }
 

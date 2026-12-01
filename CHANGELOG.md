@@ -4,6 +4,32 @@ All notable changes to **Cinder** are documented in this file.
 
 ---
 
+## [0.10.0] — Hardened & Fast — 2026-12-01
+
+### Security
+- **Shell Verification & Obfuscation Hardening (`harness-tools`, `harness-core/src/tool_dispatch.rs`):** Normalized `verify_workspace` arguments (`auto`, `default`, empty, or omitted) through `resolve_verify_workspace_args` before tool and streaming command execution so `verify_workspace("auto")` resolves cleanly to the detected project command; added PowerShell backtick/call-operator/alias obfuscation stripping (`strip_powershell_obfuscation`) and `$env:` checks in `risk.rs`.
+- **Fail-Closed Network Gate (`harness-net`):** Recovered poisoned `PrivacyMode` locks to `PrivacyMode::StrictLocal` in `NetworkGate::mode` and redirect validation policies, eliminated lock `.expect(...)` panics across audit helpers, and tracked the crate version automatically in `USER_AGENT`.
+
+### Performance & Storage
+- **Per-Session Storage Split (`harness-store`):** Moved conversation transcripts and checkpoints out of monolithic `state.json` into individual atomic `sessions/<id>.json` files with automatic legacy inline-session migration and stale-file pruning.
+- **Snapshot TTL Caching (`cinder-gui/src/backend.rs`):** Added `12s` local model scan caching and `3s` workspace/vault/dependency scan caching with targeted invalidation on workspace mutations, turns, and downloads, while tightening `SessionSummary` message previews.
+
+### Added & Improved
+- **Structure-Aware Incremental RAG (`harness-tools/src/rag.rs`):** Added Markdown heading and code-boundary chunking (`chunk_structured_text`), mtime+size incremental file reuse across re-indexes, and expanded academic/systems source extensions (`.java`, `.rkt`, `.c`, `.cpp`, `.h`, `.hpp`, `.typ`).
+- **LLM-Assisted `/compact` (`harness-core/src/compaction.rs`):** Added `compact_session_context_with_llm` (20s timeout structured summary preserving goal, edited files, errors, and next steps) with multi-line heuristic fallback.
+- **Diagnostics & Supportability (`cinder-gui/src/settings/privacy.rs`):** Added `tracing` instrumentation across provider fallbacks, auto-outsourcing, sub-agents, and managed local server starts, plus a secret-free **Copy Diagnostics** action in Privacy Settings.
+
+---
+
+## [0.9.0] — Autonomous Scholar, Model Discovery & Rounded Corners — 2026-11-30
+
+### Added & Changed
+- **OpenRouter Model Discovery & Vendor Filters (`harness-providers/src/discovery.rs`, `cinder-gui`):** Fixed `openrouter/auto` paid attribution, expanded unbounded OpenRouter discovery sorted by `openrouter_model_priority_rank`, and added provider vendor filtering (`classify_model_vendor`: Google, Anthropic, OpenAI, etc.) across the composer popover, Model Hub, and Quotas panels.
+- **Autonomous Scholar & Tool Use:** Enhanced academic workspace ergonomics and more independent tool/cloud-escalation routing decisions.
+- **Native Desktop Polish:** Applied Windows 11 DWM rounded window corners (`DwmSetWindowAttribute` / `DWMWCP_ROUND`).
+
+---
+
 ## [0.6.1] — Security Audit Hardening, Session Scratchpads, Opt-In Local Runtimes & Telemetry Fixes — 2026-11-25
 
 ### Security

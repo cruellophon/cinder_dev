@@ -353,6 +353,27 @@ pub async fn resolve_research_model(
     caller_model_id.to_string()
 }
 
+/// Choose the model for `delegate_expert`: in Hybrid Mode, pick a tier-matched Expert cloud
+/// model (Pro / Sonnet / non-lite Flash fallback) respecting remaining quota headroom.
+pub async fn resolve_expert_model(
+    ctx: &HarnessContext<'_>,
+    caller_model_id: &str,
+) -> String {
+    if ctx.gate.mode() == PrivacyMode::Hybrid {
+        let settings = ctx.store.snapshot().await.settings;
+        let (catalog, quotas) = ctx.store.build_cloud_catalog_and_quotas().await;
+        if let Some(best) = crate::router::select_tier_cloud_model(
+            &catalog,
+            &quotas,
+            &settings.fallback_chain,
+            crate::router::CloudTier::Expert,
+        ) {
+            return best;
+        }
+    }
+    caller_model_id.to_string()
+}
+
 pub async fn run_research_subagent(
     ctx: &HarnessContext<'_>,
     session_id: &str,
@@ -363,8 +384,78 @@ pub async fn run_research_subagent(
     prefer_cloud: bool,
 ) -> anyhow::Result<(String, String)> {
     let target_model = resolve_research_model(ctx, caller_model_id, prefer_cloud).await;
+    let (actual_model, final_summary) = run_readonly_subagent_loop(
+        ctx,
+        session_id,
+        workspace_root,
+        &target_model,
+        task,
+        focus_paths,
+        "Research Sub-Agent",
+        true,
+        false,
+    )
+    .await?;
+    Ok((
+        format!("[Research Sub-Agent · {actual_model}]\n{final_summary}"),
+        actual_model,
+    ))
+}
+
+pub async fn run_expert_subagent(
+    ctx: &HarnessContext<'_>,
+    session_id: &str,
+    workspace_root: &Path,
+    caller_model_id: &str,
+    task: &str,
+    extra_context: &str,
+    focus_paths: &[String],
+) -> anyhow::Result<(String, String)> {
+    let target_model = resolve_expert_model(ctx, caller_model_id).await;
+    let prompt = if extra_context.trim().is_empty() {
+        task.to_string()
+    } else {
+        format!("{task}\n\nProvided context:\n{}", extra_context.trim())
+    };
+    let (actual_model, final_summary) = run_readonly_subagent_loop(
+        ctx,
+        session_id,
+        workspace_root,
+        &target_model,
+        &prompt,
+        focus_paths,
+        "Expert Sub-Agent",
+        false,
+        true,
+    )
+    .await?;
+    Ok((
+        format!("[Expert Sub-Agent · {actual_model}]\n{final_summary}"),
+        actual_model,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_readonly_subagent_loop(
+    ctx: &HarnessContext<'_>,
+    session_id: &str,
+    workspace_root: &Path,
+    target_model: &str,
+    task: &str,
+    focus_paths: &[String],
+    agent_label: &str,
+    allow_web_tools: bool,
+    enable_thinking: bool,
+) -> anyhow::Result<(String, String)> {
     let has_ws = !workspace_root.as_os_str().is_empty() && workspace_root.is_dir();
-    let allow_web = ctx.gate.mode() == PrivacyMode::Hybrid;
+    let allow_web = allow_web_tools && ctx.gate.mode() == PrivacyMode::Hybrid;
+    tracing::info!(
+        role = agent_label,
+        model = target_model,
+        session_id = session_id,
+        allow_web = allow_web,
+        "Starting read-only sub-agent loop"
+    );
 
     let mut subagent_specs = Vec::new();
     if has_ws {
@@ -459,12 +550,14 @@ pub async fn run_research_subagent(
     };
     let web_rule = if allow_web {
         "When given a direct `http://` or `https://` URL (such as a GitHub release, repo, or docs link), ALWAYS call `fetch_url` on that exact URL first. Use `web_search` for keyword queries. Cite ONLY exact verified URLs and content returned by your tools."
+    } else if ctx.gate.mode() == PrivacyMode::Hybrid {
+        "Inspect relevant workspace files and PDFs read-only as needed, verify every logical step rigorously, and return a clear, actionable solution or critique."
     } else {
         "You are in Strict Local Mode (offline only). Inspect local workspace files strictly."
     };
 
     let sys_prompt = format!(
-        "You are Cinder's isolated Research Sub-Agent ({target_model}).\n\
+        "You are Cinder's isolated {agent_label} ({target_model}).\n\
         {ws_line}\n\
         Focus paths: {focus_str}\n\
         {web_rule}\n\
@@ -489,7 +582,7 @@ pub async fn run_research_subagent(
         .brave_search_api_key;
 
     let mut final_summary = String::new();
-    let mut actual_model = target_model.clone();
+    let mut actual_model = target_model.to_string();
     let mut tool_findings: Vec<String> = Vec::new();
     let mut last_thinking = String::new();
     let mut did_no_tools_pass = false;
@@ -500,7 +593,7 @@ pub async fn run_research_subagent(
                 Some(session_id),
                 "subagent",
                 &format!(
-                    "Research Sub-Agent ({target_model}) investigating ({}/{MAX_SUBAGENT_STEPS})...",
+                    "{agent_label} ({target_model}) investigating ({}/{MAX_SUBAGENT_STEPS})...",
                     step + 1
                 ),
                 step + 1,
@@ -513,7 +606,7 @@ pub async fn run_research_subagent(
             did_no_tools_pass = true;
         }
         let req = CompletionRequest {
-            model_id: target_model.clone(),
+            model_id: target_model.to_string(),
             system_prompt: sys_prompt.clone(),
             messages: history.clone(),
             tools: if expose_tools {
@@ -521,7 +614,7 @@ pub async fn run_research_subagent(
             } else {
                 Vec::new()
             },
-            enable_thinking: false,
+            enable_thinking,
             max_tokens: 4096,
             temperature: 0.2,
         };
@@ -556,7 +649,7 @@ pub async fn run_research_subagent(
             {
                 ToolExecutionResult {
                     output: format!(
-                        "Security Guard: tool '{}' is not permitted in the read-only Research Sub-Agent.",
+                        "Security Guard: tool '{}' is not permitted in the read-only {agent_label}.",
                         tc.name
                     ),
                     diff: None,
@@ -567,7 +660,7 @@ pub async fn run_research_subagent(
                 if let Some(secret_path) = extract_tool_secret_path(&tc.name, &tc.arguments) {
                     ToolExecutionResult {
                         output: format!(
-                            "Cloud Secret Guard: blocked automatic read of sensitive file '{secret_path}' while using cloud research model."
+                            "Cloud Secret Guard: blocked automatic read of sensitive file '{secret_path}' while using cloud sub-agent."
                         ),
                         diff: None,
                         file_path: Some(secret_path),
@@ -654,8 +747,5 @@ pub async fn run_research_subagent(
         }
     }
 
-    Ok((
-        format!("[Research Sub-Agent · {actual_model}]\n{final_summary}"),
-        actual_model,
-    ))
+    Ok((actual_model, final_summary))
 }

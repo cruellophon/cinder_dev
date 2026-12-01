@@ -116,7 +116,7 @@ fn build_coff_rsrc_from_ico(ico: &[u8]) -> Result<Vec<u8>, String> {
         data_entry_offs.push(v);
     }
 
-    while cur % 8 != 0 {
+    while !cur.is_multiple_of(8) {
         cur += 1;
     }
 
@@ -126,7 +126,7 @@ fn build_coff_rsrc_from_ico(ico: &[u8]) -> Result<Vec<u8>, String> {
         for leaf in leaves {
             v.push(cur);
             cur += leaf.data.len();
-            while cur % 8 != 0 {
+            while !cur.is_multiple_of(8) {
                 cur += 1;
             }
         }
@@ -161,9 +161,9 @@ fn build_coff_rsrc_from_ico(ico: &[u8]) -> Result<Vec<u8>, String> {
 
     // 3. Language subdirs (en-US = 0x0409)
     for (ti, (_, leaves)) in types.iter().enumerate() {
-        for li in 0..leaves.len() {
+        for off in &data_entry_offs[ti][..leaves.len()] {
             push_dir_header(&mut rsrc, 1);
-            push_dir_entry(&mut rsrc, 0x0409, data_entry_offs[ti][li] as u32);
+            push_dir_entry(&mut rsrc, 0x0409, *off as u32);
         }
     }
 

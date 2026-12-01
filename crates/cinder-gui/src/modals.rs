@@ -1,10 +1,12 @@
-use crate::app_state::{CustomTab, ForgeTab, GuiState, MainView, PromptModal, SettingsTab, StageTab};
+use crate::app_state::{
+    AgentSubTab, ExtensionsSubTab, GuiState, ModelsSubTab, PromptModal, SettingsTab, StageTab,
+};
 use crate::backend::{BackendHandle, FolderPickTarget};
 use crate::chat::format_session_markdown;
 use crate::icons::{draw_icon, Icon};
 use crate::theme::{
-    copy_to_clipboard, danger_button, ghost_button, input_frame, primary_button, secondary_button,
-    CinderPalette,
+    badge, copy_to_clipboard, danger_button, ghost_button, input_frame, primary_button,
+    secondary_button, segmented_control, CinderPalette,
 };
 use egui::{CornerRadius, Frame, Margin, Stroke};
 use std::sync::Arc;
@@ -31,6 +33,8 @@ pub fn render_modals_and_toasts(
 ) {
     render_command_palette(ctx, state, backend, p);
     render_prompt_modal(ctx, state, backend, p);
+    render_onboarding_wizard(ctx, state, backend, p);
+    render_shortcuts_modal(ctx, state, p);
     render_toast_overlay(ctx, state, p);
 }
 
@@ -92,12 +96,32 @@ fn palette_row(
     resp
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteFilterMode {
+    All,
+    Commands,
+    Skills,
+}
+
+fn parse_palette_query(raw: &str) -> (PaletteFilterMode, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        (PaletteFilterMode::Commands, rest.trim().to_ascii_lowercase())
+    } else if let Some(rest) = trimmed.strip_prefix('/') {
+        (PaletteFilterMode::Skills, rest.trim().to_ascii_lowercase())
+    } else {
+        (PaletteFilterMode::All, trimmed.to_ascii_lowercase())
+    }
+}
+
 #[derive(Clone)]
 enum PaletteAction {
     Static(&'static str),
     Workspace(String),
+    Session(String),
     Model(String),
     File(String),
+    Skill(String),
 }
 
 fn render_command_palette(
@@ -137,7 +161,7 @@ fn render_command_palette(
                     draw_icon(ui.painter(), ir, Icon::Search, p.muted);
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut state.cmd_query)
-                            .hint_text("Jump to file, project, model, view, or command... (↑↓ Enter)")
+                            .hint_text("Jump to file, chat, project, model, >command, or /skill... (↑↓ Enter)")
                             .desired_width((ui.available_width() - 56.0).max(120.0))
                             .frame(false),
                     );
@@ -153,62 +177,117 @@ fn render_command_palette(
             ui.add_space(6.0);
             ui.separator();
 
-            let q = state.cmd_query.trim().to_ascii_lowercase();
+            let (filter_mode, q) = parse_palette_query(&state.cmd_query);
             let mut entries: Vec<(String, String, PaletteAction)> = Vec::new();
 
-            let static_cmds: Vec<(&str, &'static str)> = vec![
-                ("View", "Automations & Playbooks"),
-                ("Stage", "Code Editor & Terminal"),
-                ("Stage", "Session Artifacts"),
-                ("Stage", "Workspace Diffs"),
-                ("Forge", "Local Model Vault"),
-                ("Forge", "Hugging Face GGUF Hub"),
-                ("Forge", "Cloud Quotas & API Reachability"),
-                ("Customize", "Plugins & Dependencies"),
-                ("Customize", "Skills & Codex RAG"),
-                ("Customize", "MCP Servers"),
-                ("Customize", "Workspace Rules & Projects"),
-                ("Action", "Open Project Folder..."),
-                ("Action", "New Conversation"),
-                ("Action", "New One-Off Conversation"),
-                ("Action", "Quench Local Models (Free VRAM)"),
-                ("Action", "Sync Antigravity MCP & Skills (~/.gemini)"),
-                ("Action", "Compact Chat Context (/compact)"),
-                ("Action", "Export Session Markdown (.md)"),
-                ("Settings", "Appearance & Theme (Ctrl+,)"),
-                ("Settings", "Models & API Keys"),
-                ("Settings", "Local Forge & GPU Settings"),
-                ("Settings", "Agent & Autonomy Policy"),
-                ("Settings", "Privacy & Network Audit Log"),
-            ];
-            for (kind, lbl) in static_cmds {
-                if q.is_empty()
-                    || lbl.to_ascii_lowercase().contains(&q)
-                    || kind.to_ascii_lowercase().contains(&q)
-                {
-                    entries.push((kind.into(), lbl.into(), PaletteAction::Static(lbl)));
+            if filter_mode != PaletteFilterMode::Skills {
+                let static_cmds: Vec<(&str, &'static str)> = vec![
+                    ("Focus", "Toggle Focus Stage / Chat (Ctrl+Shift+W)"),
+                    ("Workspace", "Browse Workspace Files (Ctrl+Shift+E)"),
+                    ("Stage", "Code Editor & Terminal"),
+                    ("Stage", "Session Artifacts"),
+                    ("Stage", "Workspace Diffs"),
+                    ("Vault", "Open Knowledge Graph View (Ctrl+Shift+G)"),
+                    ("Vault", "Open Today's Daily Note (Ctrl+Shift+D)"),
+                    ("Action", "Open Project Folder..."),
+                    ("Action", "New Conversation"),
+                    ("Action", "New One-Off Conversation"),
+                    ("Action", "Quench Local Models (Free VRAM)"),
+                    ("Action", "Sync Antigravity MCP & Skills (~/.gemini)"),
+                    ("Action", "Compact Chat Context (/compact)"),
+                    ("Action", "Export Session Markdown (.md)"),
+                    ("Action", "Benchmark Active Local Model (tok/s & TTFT)"),
+                    ("Action", "Toggle Strict Local / Hybrid Privacy Mode"),
+                    ("Action", "Open Setup Wizard (3-Step Onboarding)"),
+                    ("Help", "Keyboard Shortcuts Cheat Sheet (? / Ctrl+/)"),
+                    ("Theme", "Switch Theme: Slate"),
+                    ("Theme", "Switch Theme: Obsidian"),
+                    ("Theme", "Switch Theme: Nordic"),
+                    ("Theme", "Switch Theme: Light"),
+                    ("Settings", "General & Appearance (Ctrl+,)"),
+                    ("Settings", "Models & API Keys"),
+                    ("Settings", "Local Vault & GPU Forge"),
+                    ("Settings", "Local KV-Cache Quantization (f16/q8_0/q4_0)"),
+                    ("Settings", "Hugging Face GGUF Hub"),
+                    ("Settings", "Cloud Quotas & API Reachability"),
+                    ("Settings", "Agent & Autonomy Policy"),
+                    ("Settings", "Memory Review Inbox & USER.md"),
+                    ("Settings", "Skills & Codex RAG"),
+                    ("Settings", "Offline RAG Local Embeddings"),
+                    ("Settings", "Workspace Rules & Projects"),
+                    ("Settings", "Plugins & Dependencies"),
+                    ("Settings", "MCP Servers"),
+                    ("Settings", "Automations & Playbooks"),
+                    ("Settings", "Automation Inbox & Scheduled Cron Jobs"),
+                    ("Settings", "Pause / Resume Scheduled Automations"),
+                    ("Settings", "Privacy & Security"),
+                ];
+                for (kind, lbl) in static_cmds {
+                    if q.is_empty()
+                        || lbl.to_ascii_lowercase().contains(&q)
+                        || kind.to_ascii_lowercase().contains(&q)
+                    {
+                        entries.push((kind.into(), lbl.into(), PaletteAction::Static(lbl)));
+                    }
                 }
             }
-            for ws in &snap.workspaces {
-                if q.is_empty() || ws.name.to_ascii_lowercase().contains(&q) {
-                    entries.push((
-                        "Project".into(),
-                        ws.name.clone(),
-                        PaletteAction::Workspace(ws.path.clone()),
-                    ));
+
+            if filter_mode != PaletteFilterMode::Commands {
+                for sk in &snap.skills {
+                    if q.is_empty()
+                        || sk.slug.to_ascii_lowercase().contains(&q)
+                        || sk.name.to_ascii_lowercase().contains(&q)
+                    {
+                        entries.push((
+                            "Skill".into(),
+                            format!("/{} — {}", sk.slug, sk.name),
+                            PaletteAction::Skill(sk.slug.clone()),
+                        ));
+                    }
                 }
             }
-            for m in state.selectable_models(true) {
-                if q.is_empty() || m.display_name.to_ascii_lowercase().contains(&q) {
-                    entries.push((
-                        format!("Model · {}", m.provider_label),
-                        m.display_name.clone(),
-                        PaletteAction::Model(m.id.clone()),
-                    ));
+
+            if filter_mode == PaletteFilterMode::All {
+                for ws in &snap.workspaces {
+                    if q.is_empty() || ws.name.to_ascii_lowercase().contains(&q) {
+                        entries.push((
+                            "Project".into(),
+                            ws.name.clone(),
+                            PaletteAction::Workspace(ws.path.clone()),
+                        ));
+                    }
                 }
-            }
-            for f in snap.workspace_tree.iter().filter(|n| !n.is_dir).take(120) {
-                if q.is_empty() || f.rel_path.to_ascii_lowercase().contains(&q) {
+                for sess in snap.sessions.iter().take(40) {
+                    if q.is_empty() || sess.title.to_ascii_lowercase().contains(&q) {
+                        entries.push((
+                            "Chat".into(),
+                            sess.title.clone(),
+                            PaletteAction::Session(sess.id.clone()),
+                        ));
+                    }
+                }
+                for m in state.selectable_models(true) {
+                    if q.is_empty()
+                        || m.display_name.to_ascii_lowercase().contains(&q)
+                        || m.canonical_name.to_ascii_lowercase().contains(&q)
+                    {
+                        entries.push((
+                            format!("Model · {}", m.provider_label),
+                            m.display_name.clone(),
+                            PaletteAction::Model(m.id.clone()),
+                        ));
+                    }
+                }
+                let mut file_hits: Vec<&harness_tools::WorkspaceFileNode> = snap
+                    .workspace_tree
+                    .iter()
+                    .filter(|n| !n.is_dir && (q.is_empty() || n.rel_path.to_ascii_lowercase().contains(&q)))
+                    .collect();
+                file_hits.sort_by_key(|n| {
+                    let low = n.rel_path.to_ascii_lowercase();
+                    !(low.ends_with(".md") || low.ends_with(".markdown"))
+                });
+                for f in file_hits.into_iter().take(160) {
                     entries.push((
                         "File".into(),
                         f.rel_path.clone(),
@@ -255,32 +334,19 @@ fn render_command_palette(
             if let Some(action) = triggered_action {
                 match action {
                     PaletteAction::Static(lbl) => match lbl {
-                        "Automations & Playbooks" => {
-                            state.switch_main_view(MainView::Automations, true)
+                        "Toggle Focus Stage / Chat (Ctrl+Shift+W)" => {
+                            state.toggle_workspace_focus()
                         }
+                        "Browse Workspace Files (Ctrl+Shift+E)" => state.open_files_sidebar(),
                         "Code Editor & Terminal" => state.open_stage_tab(StageTab::Editor),
                         "Session Artifacts" => state.open_stage_tab(StageTab::Artifacts),
                         "Workspace Diffs" => state.open_stage_tab(StageTab::Diffs),
-                        "Local Model Vault" => {
-                            state.switch_main_view(MainView::Forge(ForgeTab::Vault), true)
+                        "Open Knowledge Graph View (Ctrl+Shift+G)" => {
+                            state.open_stage_tab(StageTab::Graph)
                         }
-                        "Hugging Face GGUF Hub" => {
-                            state.switch_main_view(MainView::Forge(ForgeTab::Hub), true)
-                        }
-                        "Cloud Quotas & API Reachability" => {
-                            state.switch_main_view(MainView::Forge(ForgeTab::Quotas), true)
-                        }
-                        "Plugins & Dependencies" => {
-                            state.switch_main_view(MainView::Customizations(CustomTab::Plugins), true)
-                        }
-                        "Skills & Codex RAG" => {
-                            state.switch_main_view(MainView::Customizations(CustomTab::Skills), true)
-                        }
-                        "MCP Servers" => {
-                            state.switch_main_view(MainView::Customizations(CustomTab::Mcp), true)
-                        }
-                        "Workspace Rules & Projects" => {
-                            state.switch_main_view(MainView::Customizations(CustomTab::Rules), true)
+                        "Open Today's Daily Note (Ctrl+Shift+D)" => {
+                            backend.open_daily_note();
+                            state.return_to_workspace();
                         }
                         "Open Project Folder..." => backend.open_folder_picker(
                             FolderPickTarget::Workspace,
@@ -288,11 +354,11 @@ fn render_command_palette(
                         ),
                         "New Conversation" => {
                             backend.create_session(None, None);
-                            state.switch_main_view(MainView::Chat, true);
+                            state.return_to_workspace();
                         }
                         "New One-Off Conversation" => {
                             backend.create_standalone_session(None);
-                            state.switch_main_view(MainView::Chat, true);
+                            state.return_to_workspace();
                         }
                         "Quench Local Models (Free VRAM)" => backend.stop_all_local_models(),
                         "Sync Antigravity MCP & Skills (~/.gemini)" => backend.sync_antigravity(),
@@ -307,18 +373,100 @@ fn render_command_palette(
                                 state.set_toast("Copied Markdown transcript.", false);
                             }
                         }
-                        "Appearance & Theme (Ctrl+,)" => {
-                            state.open_settings(SettingsTab::Appearance)
+                        "Benchmark Active Local Model (tok/s & TTFT)" => {
+                            backend.benchmark_local_model();
                         }
-                        "Models & API Keys" => state.open_settings(SettingsTab::Models),
-                        "Local Forge & GPU Settings" => state.open_settings(SettingsTab::Engine),
-                        "Agent & Autonomy Policy" => state.open_settings(SettingsTab::Agent),
-                        "Privacy & Network Audit Log" => state.open_settings(SettingsTab::Privacy),
+                        "Toggle Strict Local / Hybrid Privacy Mode" => {
+                            let next_mode = if snap.settings.privacy_mode
+                                == harness_net::PrivacyMode::StrictLocal
+                            {
+                                harness_net::PrivacyMode::Hybrid
+                            } else {
+                                harness_net::PrivacyMode::StrictLocal
+                            };
+                            backend.set_privacy(next_mode);
+                        }
+                        "Open Setup Wizard (3-Step Onboarding)" => {
+                            state.onboarding_step = 0;
+                            state.onboarding_dismissed_session = false;
+                            state.show_onboarding_wizard = true;
+                        }
+                        "Keyboard Shortcuts Cheat Sheet (? / Ctrl+/)" => {
+                            state.show_shortcuts_modal = true;
+                        }
+                        "Switch Theme: Slate" => {
+                            let mut ui_cfg = snap.settings.ui.clone();
+                            ui_cfg.theme = "cinder_forge".into();
+                            backend.save_ui_and_orch(Some(ui_cfg), None);
+                        }
+                        "Switch Theme: Obsidian" => {
+                            let mut ui_cfg = snap.settings.ui.clone();
+                            ui_cfg.theme = "singularity_obsidian".into();
+                            backend.save_ui_and_orch(Some(ui_cfg), None);
+                        }
+                        "Switch Theme: Nordic" => {
+                            let mut ui_cfg = snap.settings.ui.clone();
+                            ui_cfg.theme = "nordic_slate".into();
+                            backend.save_ui_and_orch(Some(ui_cfg), None);
+                        }
+                        "Switch Theme: Light" => {
+                            let mut ui_cfg = snap.settings.ui.clone();
+                            ui_cfg.theme = "paper_light".into();
+                            backend.save_ui_and_orch(Some(ui_cfg), None);
+                        }
+                        "General & Appearance (Ctrl+,)" => {
+                            state.open_settings(SettingsTab::General)
+                        }
+                        "Models & API Keys" => state.open_models_settings(ModelsSubTab::Providers),
+                        "Local Vault & GPU Forge" => {
+                            state.open_models_settings(ModelsSubTab::Vault)
+                        }
+                        "Local KV-Cache Quantization (f16/q8_0/q4_0)" => {
+                            state.open_settings_hub();
+                            state.settings_search = "kv".into();
+                        }
+                        "Hugging Face GGUF Hub" => state.open_models_settings(ModelsSubTab::Hub),
+                        "Cloud Quotas & API Reachability" => {
+                            state.open_models_settings(ModelsSubTab::Quotas)
+                        }
+                        "Agent & Autonomy Policy" => {
+                            state.open_agent_settings(AgentSubTab::Autonomy)
+                        }
+                        "Memory Review Inbox & USER.md" => {
+                            state.open_agent_settings(AgentSubTab::Memory)
+                        }
+                        "Skills & Codex RAG" => state.open_agent_settings(AgentSubTab::Skills),
+                        "Offline RAG Local Embeddings" => {
+                            state.open_settings_hub();
+                            state.settings_search = "embedding".into();
+                        }
+                        "Workspace Rules & Projects" => {
+                            state.open_agent_settings(AgentSubTab::Rules)
+                        }
+                        "Plugins & Dependencies" => {
+                            state.open_extensions_settings(ExtensionsSubTab::Plugins)
+                        }
+                        "MCP Servers" => state.open_extensions_settings(ExtensionsSubTab::Mcp),
+                        "Automations & Playbooks" | "Automation Inbox & Scheduled Cron Jobs" => {
+                            state.open_settings(SettingsTab::Automations)
+                        }
+                        "Pause / Resume Scheduled Automations" => {
+                            state.open_settings_hub();
+                            state.settings_search = "pause".into();
+                        }
+                        "Privacy & Security" => {
+                            state.open_settings(SettingsTab::PrivacySecurity)
+                        }
                         _ => {}
                     },
                     PaletteAction::Workspace(path) => {
                         backend.select_workspace(path);
-                        state.switch_main_view(MainView::Chat, true);
+                        state.return_to_workspace();
+                    }
+                    PaletteAction::Session(sid) => {
+                        backend.select_session(sid.clone());
+                        state.record_session_nav(sid);
+                        state.return_to_workspace();
                     }
                     PaletteAction::Model(id) => {
                         backend.update_settings(move |s| {
@@ -327,6 +475,10 @@ fn render_command_palette(
                     }
                     PaletteAction::File(rel) => {
                         backend.load_workspace_file(rel);
+                    }
+                    PaletteAction::Skill(slug) => {
+                        state.prompt_text = format!("/{slug} ");
+                        state.return_to_workspace();
                     }
                 }
                 state.show_cmd_palette = false;
@@ -796,6 +948,401 @@ fn render_prompt_modal(
                 state.prompt_modal = PromptModal::None;
             }
         }
+        PromptModal::CreateMissingNote {
+            raw_target,
+            mut candidate_rel_path,
+        } => {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new("Create Missing Vault Note")
+                .open(&mut open)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "No note matched [[{raw_target}]]. Create a new Markdown note inside the active workspace?"
+                    ));
+                    ui.add_space(6.0);
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    input_frame(p, false).show(ui, |ui| {
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut candidate_rel_path)
+                                .desired_width(340.0)
+                                .frame(false),
+                        );
+                        r.request_focus();
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, p, "Create & Open").clicked() || enter {
+                            let clean = candidate_rel_path.trim().to_string();
+                            if !clean.is_empty() {
+                                let title = raw_target
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(&raw_target)
+                                    .trim();
+                                let initial = format!("# {title}\n\n");
+                                backend.create_note_with_content(clean, initial);
+                            }
+                            done = true;
+                        }
+                        if secondary_button(ui, p, "Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            if done || !open {
+                state.prompt_modal = PromptModal::None;
+            } else {
+                state.prompt_modal = PromptModal::CreateMissingNote {
+                    raw_target,
+                    candidate_rel_path,
+                };
+            }
+        }
+        PromptModal::ConfirmRevertFiles {
+            session_id,
+            user_msg_idx,
+            affected_files,
+        } => {
+            let mut open = true;
+            let mut done = false;
+            egui::Window::new("Revert Workspace Files?")
+                .open(&mut open)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "This will rewind the conversation and restore {} workspace file(s) back to their pre-turn state:",
+                            affected_files.len()
+                        ))
+                        .color(p.text),
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("revert_files_preview_scroll")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for (rel, existed_before) in &affected_files {
+                                ui.horizontal(|ui| {
+                                    if *existed_before {
+                                        badge(ui, "Restore", p.amber, p.bg_card);
+                                    } else {
+                                        badge(ui, "Delete", p.red, p.bg_card);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(rel)
+                                            .small()
+                                            .monospace()
+                                            .color(p.text),
+                                    );
+                                });
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if danger_button(ui, p, "Revert Files").clicked() {
+                            backend.rewind_chat(session_id.clone(), user_msg_idx, true, false);
+                            done = true;
+                        }
+                        if secondary_button(ui, p, "Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            if done || !open {
+                state.prompt_modal = PromptModal::None;
+            }
+        }
+    }
+}
+
+fn render_onboarding_wizard(
+    ctx: &egui::Context,
+    state: &mut GuiState,
+    backend: &Arc<BackendHandle>,
+    p: &CinderPalette,
+) {
+    let Some(snap) = state.snap.clone() else {
+        return;
+    };
+    let should_open = state.show_onboarding_wizard
+        || (!state.onboarding_dismissed_session && !snap.settings.ui.onboarding_completed);
+    if !should_open {
+        return;
+    }
+
+    let (w, h) = compute_modal_bounds(ctx.screen_rect().size(), 560.0, 390.0);
+    let mut open = true;
+    let mut finish_wizard = false;
+    egui::Window::new("Welcome to Cinder v0.8.0")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size([w, h])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let step = state.onboarding_step.min(2);
+            ui.horizontal(|ui| {
+                badge(ui, &format!("Step {} of 3", step + 1), p.accent_hot, p.bg_card);
+                let title = match step {
+                    0 => "Privacy Posture & Safety",
+                    1 => "Models & Look",
+                    _ => "Workspace & Quick Shortcuts",
+                };
+                ui.label(egui::RichText::new(title).strong().color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, p, "Skip").clicked() {
+                        finish_wizard = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            match step {
+                0 => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Choose how Cinder handles network access. You can switch at any time from the top-right status pill.",
+                        )
+                        .small()
+                        .color(p.muted),
+                    );
+                    ui.add_space(10.0);
+                    let mode = snap.privacy_audit.privacy_mode;
+                    if let Some(next_mode) = segmented_control(
+                        ui,
+                        p,
+                        "onboard_privacy_seg",
+                        mode,
+                        &[
+                            (harness_net::PrivacyMode::StrictLocal, "Strict Local (Air-Gapped)"),
+                            (harness_net::PrivacyMode::Hybrid, "Hybrid (Cloud + Local)"),
+                        ],
+                    ) {
+                        backend.set_privacy(next_mode);
+                    }
+                    ui.add_space(10.0);
+                    p.subcard_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let desc = if mode == harness_net::PrivacyMode::StrictLocal {
+                            "Strict Local blocks all non-loopback network sockets. Only local GGUF / Ollama models and loopback endpoints can be reached."
+                        } else {
+                            "Hybrid allows cloud models (Gemini, Anthropic, OpenAI/OpenRouter) and web search while honoring Workspace Rules trust and secret guards."
+                        };
+                        ui.label(egui::RichText::new(desc).small().color(p.text));
+                    });
+                }
+                1 => {
+                    ui.label(
+                        egui::RichText::new("Pick your preferred palette colorway and review your hardware.")
+                            .small()
+                            .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                    let mut ui_cfg = snap.settings.ui.clone();
+                    let mut ui_changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        for (k, lbl) in [
+                            ("cinder_forge", "Slate"),
+                            ("singularity_obsidian", "Obsidian"),
+                            ("nordic_slate", "Nordic"),
+                            ("paper_light", "Light"),
+                        ] {
+                            let clicked = if ui_cfg.theme == k {
+                                primary_button(ui, p, lbl).clicked()
+                            } else {
+                                secondary_button(ui, p, lbl).clicked()
+                            };
+                            if clicked {
+                                ui_cfg.theme = k.into();
+                                ui_changed = true;
+                            }
+                        }
+                    });
+                    if ui_changed {
+                        backend.save_ui_and_orch(Some(ui_cfg), None);
+                    }
+                    ui.add_space(10.0);
+                    p.subcard_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let gpu_lbl = snap
+                            .hardware
+                            .gpus
+                            .first()
+                            .map(|g| format!("{} ({} MB VRAM)", g.name, g.vram_total_mb))
+                            .unwrap_or_else(|| "CPU / No discrete GPU detected".into());
+                        ui.label(
+                            egui::RichText::new(format!("Hardware: {gpu_lbl}"))
+                                .small()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Local models ready: {} · Cloud providers: Settings → Models",
+                                snap.local_models.len()
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                        ui.add_space(6.0);
+                        if secondary_button(ui, p, "Open API Keys & Local Vault").clicked() {
+                            finish_wizard = true;
+                            state.open_models_settings(ModelsSubTab::Providers);
+                        }
+                    });
+                }
+                _ => {
+                    ui.label(
+                        egui::RichText::new("Select an active project workspace or Obsidian vault, and learn top shortcuts:")
+                            .small()
+                            .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                    p.subcard_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&snap.settings.active_workspace_path)
+                                    .small()
+                                    .monospace()
+                                    .color(p.text),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if secondary_button(ui, p, "Choose Folder...").clicked() {
+                                    backend.open_folder_picker(
+                                        FolderPickTarget::Workspace,
+                                        "Select Project or Obsidian Vault Folder",
+                                    );
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(8.0);
+                    for (k, desc) in [
+                        ("Ctrl+K", "Quick Switcher: files, chats, models, >commands, /skills"),
+                        ("Ctrl+,", "Bento Control Hub & unified searchable Settings"),
+                        ("? / Ctrl+/", "Open full Keyboard Shortcuts Cheat Sheet anytime"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            badge(ui, k, p.accent, p.bg_card);
+                            ui.label(egui::RichText::new(desc).small().color(p.text));
+                        });
+                    }
+                }
+            }
+
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    if step > 0 && secondary_button(ui, p, "← Back").clicked() {
+                        state.onboarding_step = step.saturating_sub(1);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if step < 2 {
+                            if primary_button(ui, p, "Next →").clicked() {
+                                state.onboarding_step = step + 1;
+                            }
+                        } else if primary_button(ui, p, "Finish Setup").clicked() {
+                            finish_wizard = true;
+                        }
+                    });
+                });
+            });
+        });
+
+    if !open {
+        finish_wizard = true;
+    }
+    if finish_wizard {
+        let mut next_ui = snap.settings.ui.clone();
+        next_ui.onboarding_completed = true;
+        backend.save_ui_and_orch(Some(next_ui), None);
+        state.show_onboarding_wizard = false;
+        state.onboarding_dismissed_session = true;
+    }
+}
+
+fn render_shortcuts_modal(ctx: &egui::Context, state: &mut GuiState, p: &CinderPalette) {
+    if !state.show_shortcuts_modal {
+        return;
+    }
+    let (w, h) = compute_modal_bounds(ctx.screen_rect().size(), 640.0, 440.0);
+    let mut open = true;
+    egui::Window::new("Keyboard Shortcuts (? / Ctrl+/)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size([w, h])
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("shortcuts_modal_scroll")
+                .show(ui, |ui| {
+                    let sections: &[(&str, &[(&str, &str)])] = &[
+                        (
+                            "Navigation & Workspace",
+                            &[
+                                ("Ctrl+K", "Open Command Palette (>commands, /skills, files, settings)"),
+                                ("Ctrl+,", "Open / Close Control Hub Settings"),
+                                ("Ctrl+B", "Toggle Left Sidebar (Chats & Files)"),
+                                ("Ctrl+E", "Toggle Coding & Knowledge Stage"),
+                                ("Ctrl+Shift+W", "Toggle Focus Stage / Chat"),
+                                ("Ctrl+Shift+E", "Toggle Workspace File Browser"),
+                                ("Ctrl+Shift+F", "Search Past Chats (BM25)"),
+                                ("? / Ctrl+/", "Show or Hide This Shortcut Sheet"),
+                            ],
+                        ),
+                        (
+                            "Vault, Editor & Chat",
+                            &[
+                                ("Ctrl+Shift+G", "Open Obsidian Knowledge Graph"),
+                                ("Ctrl+Shift+D", "Open Today's Daily Note"),
+                                ("Ctrl+S", "Save Active Editor File"),
+                                ("Ctrl+F / Ctrl+W", "Find in Editor / Close Active Tab"),
+                                ("Ctrl+`", "Toggle Integrated Terminal"),
+                                ("Ctrl+V", "Attach Clipboard Screenshot / Image or File"),
+                                ("Enter (while busy)", "Queue Mid-Turn Steering Note"),
+                                ("Esc", "Close Palette / Modal / Drawer"),
+                            ],
+                        ),
+                        (
+                            "Control Hub (Settings)",
+                            &[
+                                ("1 – 6", "Jump directly to Bento Cards 1–6"),
+                                ("/", "Focus Settings Search Bar"),
+                                ("Esc", "Return from Section to Control Hub"),
+                            ],
+                        ),
+                    ];
+                    for (heading, rows) in sections {
+                        ui.label(egui::RichText::new(*heading).strong().color(p.accent_hot));
+                        ui.add_space(4.0);
+                        p.subcard_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (key, desc) in *rows {
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(142.0, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            badge(ui, key, p.accent, p.bg_elev);
+                                        },
+                                    );
+                                    ui.label(egui::RichText::new(*desc).small().color(p.text));
+                                });
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+        });
+    if !open {
+        state.show_shortcuts_modal = false;
     }
 }
 
@@ -809,6 +1356,7 @@ fn render_toast_overlay(ctx: &egui::Context, state: &mut GuiState, p: &CinderPal
     }
 
     let col = if is_err { p.red } else { p.accent_hot };
+    let mut dismiss = false;
     egui::Area::new(egui::Id::new("cinder_toast_area"))
         .order(egui::Order::Tooltip)
         .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -18.0])
@@ -819,15 +1367,26 @@ fn render_toast_overlay(ctx: &egui::Context, state: &mut GuiState, p: &CinderPal
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(14, 9))
                 .show(ui, |ui| {
-                    ui.set_max_width(420.0);
-                    ui.label(egui::RichText::new(msg).color(p.text));
+                    ui.set_max_width(440.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(msg).color(p.text));
+                        if ghost_button(ui, p, "×")
+                            .on_hover_text("Dismiss")
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
                 });
         });
+    if dismiss {
+        state.toast = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compute_modal_bounds;
+    use super::{compute_modal_bounds, parse_palette_query, PaletteFilterMode};
 
     #[test]
     fn compute_modal_bounds_clamps_to_small_and_large_viewports() {
@@ -840,5 +1399,21 @@ mod tests {
 
         let (tw, th) = compute_modal_bounds(egui::vec2(260.0, 220.0), 680.0, 560.0);
         assert!(tw >= 200.0 && th >= 180.0);
+    }
+
+    #[test]
+    fn palette_query_parser_handles_command_and_skill_prefixes() {
+        assert_eq!(
+            parse_palette_query("  > Toggle Stage "),
+            (PaletteFilterMode::Commands, "toggle stage".into())
+        );
+        assert_eq!(
+            parse_palette_query("/rust-audit"),
+            (PaletteFilterMode::Skills, "rust-audit".into())
+        );
+        assert_eq!(
+            parse_palette_query("notes.md"),
+            (PaletteFilterMode::All, "notes.md".into())
+        );
     }
 }

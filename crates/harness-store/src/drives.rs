@@ -103,15 +103,33 @@ pub fn probe_storage_drives() -> Vec<DriveInfo> {
     drives
 }
 
+pub(crate) const LEGACY_APP_DATA_DIR_NAME: &str = "Project_Bumbo";
+
+/// Resolves `%LOCALAPPDATA%/Cinder`, migrating an existing legacy data folder if present.
+pub(crate) fn resolve_default_app_data_dir(local_root: &Path) -> PathBuf {
+    let cinder_dir = local_root.join("Cinder");
+    if cinder_dir.exists() {
+        return cinder_dir;
+    }
+    let legacy_dir = local_root.join(LEGACY_APP_DATA_DIR_NAME);
+    if legacy_dir.exists() {
+        if std::fs::rename(&legacy_dir, &cinder_dir).is_ok() {
+            return cinder_dir;
+        }
+        return legacy_dir;
+    }
+    cinder_dir
+}
+
 #[derive(Debug, Clone)]
-pub struct BumboPaths {
+pub struct CinderPaths {
     pub app_data_dir: PathBuf,
     pub engines_dir: PathBuf,
     pub state_file: PathBuf,
     pub default_vault_dir: PathBuf,
 }
 
-impl BumboPaths {
+impl CinderPaths {
     pub fn discover() -> Self {
         // `CINDER_DATA_DIR` lets a portable install (or a test run) keep its state
         // somewhere other than the per-user default.
@@ -119,9 +137,8 @@ impl BumboPaths {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| {
-                dirs::data_local_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("Project_Bumbo")
+                let local_root = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+                resolve_default_app_data_dir(&local_root)
             });
         let engines_dir = base.join("engines");
         let state_file = base.join("state.json");
@@ -129,6 +146,19 @@ impl BumboPaths {
         let drives = probe_storage_drives();
         let default_vault_dir = choose_smart_vault_dir(&base, &drives);
 
+        Self {
+            app_data_dir: base,
+            engines_dir,
+            state_file,
+            default_vault_dir,
+        }
+    }
+
+    /// Deterministic directory layout rooted at `base` without probing host storage drives.
+    pub fn from_base_dir(base: PathBuf) -> Self {
+        let engines_dir = base.join("engines");
+        let state_file = base.join("state.json");
+        let default_vault_dir = base.join("models");
         Self {
             app_data_dir: base,
             engines_dir,
@@ -150,6 +180,26 @@ impl BumboPaths {
     /// Global skills (`<name>/SKILL.md`, Antigravity-compatible layout).
     pub fn skills_dir(&self) -> PathBuf {
         self.app_data_dir.join("skills")
+    }
+
+    /// Persistent bounded memory (`USER.md`, `workspaces/<hash>/MEMORY.md`, `revisions.json`).
+    pub fn memory_dir(&self) -> PathBuf {
+        self.app_data_dir.join("memory")
+    }
+
+    /// SHA-256 skill revision ledger file.
+    pub fn skill_ledger_file(&self) -> PathBuf {
+        self.skills_dir().join("skill_ledger.json")
+    }
+
+    /// Individual per-session JSON persistence directory (`sessions/<id>.json`).
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.app_data_dir.join("sessions")
+    }
+
+    /// Persistent local cron schedules (`jobs.json`) and Automation Inbox history (`runs.json`).
+    pub fn automations_dir(&self) -> PathBuf {
+        self.app_data_dir.join("automations")
     }
 
     /// Root directory for isolated standalone session scratchpads.
@@ -208,9 +258,43 @@ fn choose_smart_vault_dir(app_data_dir: &Path, drives: &[DriveInfo]) -> PathBuf 
             .filter(|d| !d.name.eq_ignore_ascii_case("C:") && d.free_bytes > 50 * GB)
             .max_by_key(|d| d.free_bytes)
         {
-            return PathBuf::from(&best_other.mount_point).join("Project_Bumbo_Models");
+            return PathBuf::from(&best_other.mount_point).join("Cinder_Models");
         }
     }
 
     app_data_dir.join("models")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn resolve_default_app_data_dir_migrates_legacy_dir_and_prefers_cinder() {
+        let root = std::env::temp_dir().join(format!("cinder_drives_mig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Fresh install picks `Cinder`.
+        let fresh = resolve_default_app_data_dir(&root);
+        assert_eq!(fresh, root.join("Cinder"));
+
+        // 2. Existing legacy folder is renamed cleanly into `Cinder`, preserving contents.
+        let legacy = root.join(LEGACY_APP_DATA_DIR_NAME);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("state.json"), "{\"ok\":true}").unwrap();
+        let migrated = resolve_default_app_data_dir(&root);
+        assert_eq!(migrated, root.join("Cinder"));
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read_to_string(migrated.join("state.json")).unwrap(),
+            "{\"ok\":true}"
+        );
+
+        // 3. Subsequent calls keep using `Cinder` directly.
+        let existing = resolve_default_app_data_dir(&root);
+        assert_eq!(existing, root.join("Cinder"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

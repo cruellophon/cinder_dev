@@ -166,6 +166,50 @@ pub enum ActiveServerBackend {
     OllamaLoopback,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheQuant {
+    F16,
+    #[default]
+    Q8_0,
+    Q4_0,
+}
+
+impl KvCacheQuant {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f16" => Self::F16,
+            "q4_0" | "q4" => Self::Q4_0,
+            _ => Self::Q8_0,
+        }
+    }
+
+    pub fn as_llama_arg(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+
+    pub fn kv_bytes_multiplier(self) -> f64 {
+        match self {
+            Self::F16 => 1.0,
+            Self::Q8_0 => 0.53,
+            Self::Q4_0 => 0.29,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalInferenceTelemetry {
+    pub last_tokens_per_sec: Option<f64>,
+    pub last_prompt_tok_per_sec: Option<f64>,
+    pub last_ttft_ms: Option<u64>,
+    pub last_completion_tokens: u64,
+    pub last_measured_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub running: bool,
@@ -191,6 +235,10 @@ pub struct ServerStatus {
     pub recent_logs: Vec<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub kv_cache_type: String,
+    #[serde(default)]
+    pub telemetry: LocalInferenceTelemetry,
 }
 
 pub fn probe_hardware() -> HardwareReport {
@@ -508,10 +556,22 @@ pub fn assess_vram_fit(
     ctx_size: u32,
     vram_total_mb: u64,
 ) -> VramFitAssessment {
+    assess_vram_fit_with_kv(file_size_bytes, ctx_size, vram_total_mb, KvCacheQuant::Q8_0)
+}
+
+pub fn assess_vram_fit_with_kv(
+    file_size_bytes: u64,
+    ctx_size: u32,
+    vram_total_mb: u64,
+    kv_quant: KvCacheQuant,
+) -> VramFitAssessment {
     let weights_mb = file_size_bytes / (1024 * 1024);
-    let kv_cache_mb = (((ctx_size as f64 / 4096.0) * (weights_mb as f64 * 0.055).max(192.0))
-        .round() as u64)
-        .max(128);
+    let f16_mb_per_4k = (weights_mb as f64 * 0.104).max(362.0);
+    let kv_cache_mb = (((ctx_size as f64 / 4096.0)
+        * f16_mb_per_4k
+        * kv_quant.kv_bytes_multiplier())
+    .round() as u64)
+        .max(96);
     let compute_buffer_mb = 600u64;
     let estimated_total_mb = weights_mb + kv_cache_mb + compute_buffer_mb;
 
@@ -747,10 +807,19 @@ pub fn scan_local_models(
     vram_total_mb: u64,
     ctx_size: u32,
 ) -> Vec<LocalModelEntry> {
+    scan_local_models_with_kv(vault_dir, vram_total_mb, ctx_size, KvCacheQuant::Q8_0)
+}
+
+pub fn scan_local_models_with_kv(
+    vault_dir: &Path,
+    vram_total_mb: u64,
+    ctx_size: u32,
+    kv_quant: KvCacheQuant,
+) -> Vec<LocalModelEntry> {
     let mut models = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
 
-    // 1. Scan Bumbo Model Vault (.gguf files)
+    // 1. Scan Cinder Model Vault (.gguf files)
     if vault_dir.exists() {
         for entry in WalkDir::new(vault_dir).max_depth(3).into_iter().flatten() {
             let path = entry.path();
@@ -791,7 +860,7 @@ pub fn scan_local_models(
                     quant,
                     is_embedding,
                     is_valid_gguf,
-                    vram_fit: assess_vram_fit(size_bytes, ctx_size, vram_total_mb),
+                    vram_fit: assess_vram_fit_with_kv(size_bytes, ctx_size, vram_total_mb, kv_quant),
                 });
             }
         }
@@ -870,10 +939,11 @@ pub fn scan_local_models(
                                             quant: "GGUF Blob".into(),
                                             is_embedding,
                                             is_valid_gguf,
-                                            vram_fit: assess_vram_fit(
+                                            vram_fit: assess_vram_fit_with_kv(
                                                 size_bytes,
                                                 ctx_size,
                                                 vram_total_mb,
+                                                kv_quant,
                                             ),
                                         });
                                     }
@@ -1011,7 +1081,7 @@ pub async fn inspect_hf_repo(
         });
     }
 
-    files.sort_by(|a, b| a.size_bytes.cmp(&b.size_bytes));
+    files.sort_by_key(|f| f.size_bytes);
     Ok(HfRepoDetails {
         repo_id: clean_repo.to_string(),
         downloads: raw.downloads.unwrap_or(0),
@@ -1020,12 +1090,20 @@ pub async fn inspect_hf_repo(
     })
 }
 
+type DownloadCancelMap = Arc<RwLock<HashMap<String, (u64, watch::Sender<bool>)>>>;
+
 pub struct DownloadManager {
     jobs: Arc<RwLock<HashMap<String, DownloadJob>>>,
-    cancels: Arc<RwLock<HashMap<String, (u64, watch::Sender<bool>)>>>,
+    cancels: DownloadCancelMap,
     generations: Arc<RwLock<HashMap<String, u64>>>,
     next_seq: AtomicU64,
     next_gen: AtomicU64,
+}
+
+impl Default for DownloadManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DownloadManager {
@@ -1110,6 +1188,7 @@ impl DownloadManager {
         Ok(job)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_hf_download(
         &self,
         gate: Arc<NetworkGate>,
@@ -1237,7 +1316,7 @@ impl DownloadManager {
 
 async fn finish_download_task(
     jobs_ref: &Arc<RwLock<HashMap<String, DownloadJob>>>,
-    cancels_ref: &Arc<RwLock<HashMap<String, (u64, watch::Sender<bool>)>>>,
+    cancels_ref: &DownloadCancelMap,
     generations_ref: &Arc<RwLock<HashMap<String, u64>>>,
     job_id: &str,
     my_gen: u64,
@@ -1320,6 +1399,7 @@ async fn send_hf_get(
     Ok(Some(resp))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_resumable_download(
     gate: &NetworkGate,
     jobs: &Arc<RwLock<HashMap<String, DownloadJob>>>,
@@ -1540,12 +1620,10 @@ struct OllamaTagModel {
 const MAX_SERVER_LOG_LINES: usize = 40;
 
 fn truncate_chars_with_ellipsis(s: &str, max_chars: usize) -> String {
-    let mut count = 0usize;
-    for (idx, _) in s.char_indices() {
+    for (count, (idx, _)) in s.char_indices().enumerate() {
         if count == max_chars {
             return format!("{}…", s[..idx].trim_end());
         }
-        count += 1;
     }
     s.to_string()
 }
@@ -1620,6 +1698,7 @@ pub struct ServerManager {
     running: Arc<RwLock<Option<ManagedProcess>>>,
     recent_logs: Arc<RwLock<VecDeque<String>>>,
     last_error: Arc<RwLock<Option<String>>>,
+    telemetry: Arc<RwLock<LocalInferenceTelemetry>>,
 }
 
 struct ManagedProcess {
@@ -1631,6 +1710,7 @@ struct ManagedProcess {
     port: u16,
     ctx_size: u32,
     gpu_layers: i32,
+    kv_cache_type: String,
     expose_local_api: bool,
     ephemeral_token: Option<String>,
     has_mmproj: bool,
@@ -1650,7 +1730,25 @@ impl ServerManager {
             running: Arc::new(RwLock::new(None)),
             recent_logs: Arc::new(RwLock::new(VecDeque::with_capacity(MAX_SERVER_LOG_LINES))),
             last_error: Arc::new(RwLock::new(None)),
+            telemetry: Arc::new(RwLock::new(LocalInferenceTelemetry::default())),
         }
+    }
+
+    pub async fn record_telemetry(&self, telemetry: LocalInferenceTelemetry) {
+        *self.telemetry.write().await = telemetry;
+    }
+
+    pub async fn record_live_metrics(
+        &self,
+        tokens_per_sec: Option<f64>,
+        ttft_ms: Option<u64>,
+        completion_tokens: u64,
+    ) {
+        let mut guard = self.telemetry.write().await;
+        guard.last_tokens_per_sec = tokens_per_sec;
+        guard.last_ttft_ms = ttft_ms;
+        guard.last_completion_tokens = completion_tokens;
+        guard.last_measured_at = Some(Utc::now());
     }
 
     pub fn llama_server_binary(&self) -> PathBuf {
@@ -1684,20 +1782,18 @@ impl ServerManager {
             if let Ok(req) =
                 gate.request(Method::GET, "http://127.0.0.1:11434/api/tags", "ollama_probe")
             {
-                if let Ok(resp) =
+                if let Ok(Ok(ok_resp)) =
                     tokio::time::timeout(std::time::Duration::from_millis(450), req.send()).await
                 {
-                    if let Ok(ok_resp) = resp {
-                        if ok_resp.status().is_success() {
-                            ollama_detected = true;
-                            if let Ok(parsed) = ok_resp.json::<OllamaTagsResp>().await {
-                                ollama_models = parsed
-                                    .models
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|m| m.name)
-                                    .collect();
-                            }
+                    if ok_resp.status().is_success() {
+                        ollama_detected = true;
+                        if let Ok(parsed) = ok_resp.json::<OllamaTagsResp>().await {
+                            ollama_models = parsed
+                                .models
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|m| m.name)
+                                .collect();
                         }
                     }
                 }
@@ -1995,12 +2091,15 @@ impl ServerManager {
                         has_mmproj: false,
                         recent_logs: logs_snapshot,
                         last_error: Some(err_msg),
+                        kv_cache_type: String::new(),
+                        telemetry: self.telemetry.read().await.clone(),
                     };
                 }
             }
             let recent_logs: Vec<String> =
                 self.recent_logs.read().await.iter().cloned().collect();
             let last_error = self.last_error.read().await.clone();
+            let telemetry = self.telemetry.read().await.clone();
             return ServerStatus {
                 running: true,
                 backend: proc.backend,
@@ -2020,11 +2119,14 @@ impl ServerManager {
                 has_mmproj: proc.has_mmproj,
                 recent_logs,
                 last_error,
+                kv_cache_type: proc.kv_cache_type.clone(),
+                telemetry,
             };
         }
 
         let recent_logs: Vec<String> = self.recent_logs.read().await.iter().cloned().collect();
         let last_error = self.last_error.read().await.clone();
+        let telemetry = self.telemetry.read().await.clone();
         ServerStatus {
             running: false,
             backend: ActiveServerBackend::None,
@@ -2044,6 +2146,8 @@ impl ServerManager {
             has_mmproj: false,
             recent_logs,
             last_error,
+            kv_cache_type: String::new(),
+            telemetry,
         }
     }
 
@@ -2152,6 +2256,7 @@ impl ServerManager {
 
     /// Stops any managed `llama-server` / `ollama` child AND evicts all resident Ollama models (`keep_alive: 0`).
     pub async fn stop_all_local_models(&self, gate: &NetworkGate) -> anyhow::Result<Vec<String>> {
+        tracing::info!("Stopping managed local models and evicting Ollama VRAM residents");
         let mut unloaded = Vec::new();
         let managed = {
             let mut guard = self.running.write().await;
@@ -2212,6 +2317,29 @@ impl ServerManager {
         gpu_layers: i32,
         expose_local_api: bool,
     ) -> anyhow::Result<ServerStatus> {
+        self.start_local_model_with_kv(
+            gate,
+            model,
+            requested_port,
+            ctx_size,
+            gpu_layers,
+            expose_local_api,
+            KvCacheQuant::Q8_0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_local_model_with_kv(
+        &self,
+        gate: &NetworkGate,
+        model: &LocalModelEntry,
+        requested_port: u16,
+        ctx_size: u32,
+        gpu_layers: i32,
+        expose_local_api: bool,
+        kv_quant: KvCacheQuant,
+    ) -> anyhow::Result<ServerStatus> {
         self.stop_server().await?;
         self.recent_logs.write().await.clear();
         *self.last_error.write().await = None;
@@ -2222,7 +2350,7 @@ impl ServerManager {
             let token = if expose_local_api {
                 None
             } else {
-                Some(format!("bumbo-{}", Uuid::new_v4()))
+                Some(format!("cinder-{}", Uuid::new_v4()))
             };
 
             let effective_ngl = if gpu_layers >= 99 && model.vram_fit.tier != FitTier::FitsInVram {
@@ -2245,6 +2373,7 @@ impl ServerManager {
                 port,
                 ctx_size,
                 effective_ngl,
+                kv_quant,
                 token.as_deref(),
                 mmproj_opt.as_deref(),
                 Arc::clone(&self.recent_logs),
@@ -2270,6 +2399,7 @@ impl ServerManager {
                         port,
                         ctx_size,
                         effective_ngl,
+                        kv_quant,
                         token.as_deref(),
                         None,
                         Arc::clone(&self.recent_logs),
@@ -2291,6 +2421,15 @@ impl ServerManager {
 
             let endpoint = format!("http://127.0.0.1:{port}");
             let now = Utc::now();
+            tracing::info!(
+                model_id = %model.id,
+                port = port,
+                ctx_size = ctx_size,
+                gpu_layers = effective_ngl,
+                kv_cache = %kv_quant.as_llama_arg(),
+                has_mmproj = has_mmproj,
+                "Started managed llama-server"
+            );
             *self.running.write().await = Some(ManagedProcess {
                 backend: ActiveServerBackend::LlamaServer,
                 child: Some(child),
@@ -2300,6 +2439,7 @@ impl ServerManager {
                 port,
                 ctx_size,
                 gpu_layers: effective_ngl,
+                kv_cache_type: kv_quant.as_llama_arg().to_string(),
                 expose_local_api,
                 ephemeral_token: token,
                 has_mmproj,
@@ -2376,6 +2516,7 @@ impl ServerManager {
                     port: 11434,
                     ctx_size,
                     gpu_layers,
+                    kv_cache_type: "default".into(),
                     expose_local_api: true,
                     ephemeral_token: None,
                     has_mmproj: ollama_has_vision,
@@ -2419,6 +2560,116 @@ impl ServerManager {
         }
         false
     }
+
+    pub async fn benchmark_active_server(
+        &self,
+        gate: &NetworkGate,
+    ) -> anyhow::Result<LocalInferenceTelemetry> {
+        let Some((backend, endpoint, token, model_name)) = self.active_endpoint_and_token().await else {
+            anyhow::bail!("No active local model is currently running to benchmark.");
+        };
+        let started = std::time::Instant::now();
+        let val: serde_json::Value = match backend {
+            ActiveServerBackend::LlamaServer => {
+                let url = format!("{endpoint}/v1/chat/completions");
+                let mut req = gate
+                    .request(Method::POST, &url, "local_benchmark")?
+                    .json(&serde_json::json!({
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "Count sequentially from 1 to 20 separated by spaces."}],
+                        "max_tokens": 64,
+                        "temperature": 0.0,
+                        "stream": false
+                    }));
+                if let Some(tok) = token.as_deref() {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = tokio::time::timeout(std::time::Duration::from_secs(30), req.send())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Benchmark request timed out after 30s"))??;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!("Local benchmark returned HTTP {st}: {body}");
+                }
+                resp.json().await?
+            }
+            ActiveServerBackend::OllamaLoopback => {
+                let url = format!("{endpoint}/api/chat");
+                let req = gate
+                    .request(Method::POST, &url, "local_benchmark_ollama")?
+                    .json(&serde_json::json!({
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": "Count sequentially from 1 to 20 separated by spaces."}],
+                        "stream": false,
+                        "options": { "num_predict": 64, "temperature": 0.0 }
+                    }));
+                let resp = tokio::time::timeout(std::time::Duration::from_secs(30), req.send())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Ollama benchmark timed out after 30s"))??;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!("Ollama benchmark returned HTTP {st}: {body}");
+                }
+                resp.json().await?
+            }
+            ActiveServerBackend::None => {
+                anyhow::bail!("No active local model backend.");
+            }
+        };
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let telemetry = parse_llama_timings_telemetry(&val, elapsed_ms);
+        self.record_telemetry(telemetry.clone()).await;
+        Ok(telemetry)
+    }
+}
+
+pub fn parse_llama_timings_telemetry(
+    val: &serde_json::Value,
+    elapsed_ms: u64,
+) -> LocalInferenceTelemetry {
+    let completion_tokens = val["usage"]["completion_tokens"]
+        .as_u64()
+        .or_else(|| val["timings"]["predicted_n"].as_u64())
+        .or_else(|| val["eval_count"].as_u64())
+        .unwrap_or(0);
+
+    let last_tokens_per_sec = val["timings"]["predicted_per_second"]
+        .as_f64()
+        .or_else(|| {
+            let ec = val["eval_count"].as_f64()?;
+            let ed_ns = val["eval_duration"].as_f64()?;
+            (ec > 0.0 && ed_ns > 0.0).then_some(ec / (ed_ns / 1_000_000_000.0))
+        })
+        .or_else(|| {
+            (completion_tokens > 0 && elapsed_ms > 0)
+                .then_some((completion_tokens as f64) / (elapsed_ms as f64 / 1000.0))
+        });
+
+    let last_prompt_tok_per_sec = val["timings"]["prompt_per_second"].as_f64().or_else(|| {
+        let pe = val["prompt_eval_count"].as_f64()?;
+        let pd_ns = val["prompt_eval_duration"].as_f64()?;
+        (pe > 0.0 && pd_ns > 0.0).then_some(pe / (pd_ns / 1_000_000_000.0))
+    });
+
+    let last_ttft_ms = val["timings"]["prompt_ms"]
+        .as_f64()
+        .map(|ms| ms.round().max(0.0) as u64)
+        .or_else(|| {
+            val["prompt_eval_duration"]
+                .as_f64()
+                .map(|ns| (ns / 1_000_000.0).round().max(0.0) as u64)
+        });
+
+    LocalInferenceTelemetry {
+        last_tokens_per_sec,
+        last_prompt_tok_per_sec,
+        last_ttft_ms,
+        last_completion_tokens: completion_tokens,
+        last_measured_at: Some(Utc::now()),
+    }
 }
 
 fn find_companion_mmproj(model_path: &Path) -> Option<PathBuf> {
@@ -2461,11 +2712,13 @@ async fn spawn_and_wait_llama_server(
     port: u16,
     ctx_size: u32,
     effective_ngl: i32,
+    kv_quant: KvCacheQuant,
     token: Option<&str>,
     mmproj_opt: Option<&Path>,
     recent_logs: Arc<RwLock<VecDeque<String>>>,
 ) -> anyhow::Result<Child> {
     let mut cmd = tokio::process::Command::new(bin);
+    let kv_arg = kv_quant.as_llama_arg();
     cmd.args([
         "--model",
         &model.gguf_path,
@@ -2480,9 +2733,9 @@ async fn spawn_and_wait_llama_server(
         "-fa",
         "on",
         "--cache-type-k",
-        "q8_0",
+        kv_arg,
         "--cache-type-v",
-        "q8_0",
+        kv_arg,
         "--no-webui",
         "--jinja",
     ]);
@@ -2583,7 +2836,7 @@ fn find_local_ollama_binary() -> Option<PathBuf> {
                 return Some(p);
             }
         }
-        return Some(PathBuf::from("ollama.exe"));
+        Some(PathBuf::from("ollama.exe"))
     }
     #[cfg(not(windows))]
     {
@@ -3404,5 +3657,52 @@ nothex  llama-b12800-bin-ubuntu-x64.tar.gz
         let cpu_huge = assess_vram_fit(20 * 1024 * 1024 * 1024, 8192, 0);
         let cpu_oom = assess_oom_risk(&cpu_huge, 8192, 0, 0, 16_384);
         assert_eq!(cpu_oom.level, OomRiskLevel::HighOomRisk);
+    }
+
+    #[test]
+    fn kv_cache_scaling_decreases_monotonically_from_f16_to_q8_to_q4_and_scales_with_ctx() {
+        let model_bytes = 8 * 1024 * 1024 * 1024;
+        for ctx in [8192_u32, 16384, 32768, 65536] {
+            let f16 = assess_vram_fit_with_kv(model_bytes, ctx, 12_288, KvCacheQuant::F16);
+            let q8 = assess_vram_fit_with_kv(model_bytes, ctx, 12_288, KvCacheQuant::Q8_0);
+            let q4 = assess_vram_fit_with_kv(model_bytes, ctx, 12_288, KvCacheQuant::Q4_0);
+            assert!(
+                f16.kv_cache_mb > q8.kv_cache_mb && q8.kv_cache_mb > q4.kv_cache_mb,
+                "at ctx {ctx}: f16={}, q8={}, q4={}",
+                f16.kv_cache_mb,
+                q8.kv_cache_mb,
+                q4.kv_cache_mb
+            );
+        }
+        let c8 = assess_vram_fit_with_kv(model_bytes, 8192, 12_288, KvCacheQuant::Q8_0);
+        let c32 = assess_vram_fit_with_kv(model_bytes, 32768, 12_288, KvCacheQuant::Q8_0);
+        assert!(c32.kv_cache_mb >= c8.kv_cache_mb * 3);
+    }
+
+    #[test]
+    fn parse_llama_timings_telemetry_extracts_tps_and_ttft() {
+        let llama_json = serde_json::json!({
+            "usage": { "completion_tokens": 50 },
+            "timings": {
+                "predicted_n": 50,
+                "predicted_per_second": 74.5,
+                "prompt_per_second": 620.0,
+                "prompt_ms": 48.2
+            }
+        });
+        let t1 = parse_llama_timings_telemetry(&llama_json, 720);
+        assert_eq!(t1.last_completion_tokens, 50);
+        assert!((t1.last_tokens_per_sec.unwrap() - 74.5).abs() < 0.01);
+        assert_eq!(t1.last_ttft_ms, Some(48));
+
+        let ollama_json = serde_json::json!({
+            "eval_count": 60,
+            "eval_duration": 1_000_000_000_u64,
+            "prompt_eval_count": 20,
+            "prompt_eval_duration": 50_000_000_u64
+        });
+        let t2 = parse_llama_timings_telemetry(&ollama_json, 1050);
+        assert!((t2.last_tokens_per_sec.unwrap() - 60.0).abs() < 0.01);
+        assert_eq!(t2.last_ttft_ms, Some(50));
     }
 }

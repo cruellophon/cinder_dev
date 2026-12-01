@@ -18,8 +18,10 @@ struct CachedCodeEntry {
     job: Arc<egui::text::LayoutJob>,
 }
 
+type MdAstCacheMap = HashMap<u64, (String, Arc<Vec<MdBlock>>)>;
+
 thread_local! {
-    static MD_AST_CACHE: RefCell<HashMap<u64, (String, Arc<Vec<MdBlock>>)>> =
+    static MD_AST_CACHE: RefCell<MdAstCacheMap> =
         RefCell::new(HashMap::with_capacity(128));
     static CODE_JOB_CACHE: RefCell<HashMap<u64, CachedCodeEntry>> =
         RefCell::new(HashMap::with_capacity(64));
@@ -116,6 +118,7 @@ pub enum MdBlock {
     Quote(String),
     Alert { kind: String, text: String },
     Code { lang: String, code: String },
+    MathBlock(String),
     Table { headers: Vec<String>, rows: Vec<Vec<String>> },
     Rule,
 }
@@ -159,6 +162,468 @@ pub fn normalize_inline_latex(input: &str) -> String {
     s
 }
 
+fn skip_math_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_math_braced_group(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let brace_pos = skip_math_ws(bytes, start);
+    if bytes.get(brace_pos) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = brace_pos;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some((s[brace_pos + 1..i].to_string(), i + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn read_math_atom(s: &str, start: usize) -> Option<(String, usize)> {
+    if let Some(group) = read_math_braced_group(s, start) {
+        return Some(group);
+    }
+    let pos = skip_math_ws(s.as_bytes(), start);
+    let ch = s.get(pos..)?.chars().next()?;
+    if ch == '\\' {
+        let mut end = pos + 1;
+        let bytes = s.as_bytes();
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end == pos + 1 && end < bytes.len() {
+            end += s[end..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        }
+        return Some((s[pos..end].to_string(), end));
+    }
+    Some((ch.to_string(), pos + ch.len_utf8()))
+}
+
+fn wrap_compound_frac_part(part: &str) -> String {
+    let t = part.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let already_grouped = t.starts_with('(') && t.ends_with(')');
+    if !already_grouped && (t.contains(' ') || t.contains('+') || t.contains('-') || t.contains('/'))
+    {
+        format!("({t})")
+    } else {
+        t.to_string()
+    }
+}
+
+fn to_unicode_superscript_char(c: char) -> Option<char> {
+    match c {
+        '0' => Some('⁰'),
+        '1' => Some('¹'),
+        '2' => Some('²'),
+        '3' => Some('³'),
+        '4' => Some('⁴'),
+        '5' => Some('⁵'),
+        '6' => Some('⁶'),
+        '7' => Some('⁷'),
+        '8' => Some('⁸'),
+        '9' => Some('⁹'),
+        '+' => Some('⁺'),
+        '-' => Some('⁻'),
+        '=' => Some('⁼'),
+        '(' => Some('⁽'),
+        ')' => Some('⁾'),
+        'n' => Some('ⁿ'),
+        'i' => Some('ⁱ'),
+        _ => None,
+    }
+}
+
+fn to_unicode_subscript_char(c: char) -> Option<char> {
+    match c {
+        '0' => Some('₀'),
+        '1' => Some('₁'),
+        '2' => Some('₂'),
+        '3' => Some('₃'),
+        '4' => Some('₄'),
+        '5' => Some('₅'),
+        '6' => Some('₆'),
+        '7' => Some('₇'),
+        '8' => Some('₈'),
+        '9' => Some('₉'),
+        '+' => Some('₊'),
+        '-' => Some('₋'),
+        '=' => Some('₌'),
+        '(' => Some('₍'),
+        ')' => Some('₎'),
+        'a' => Some('ₐ'),
+        'e' => Some('ₑ'),
+        'h' => Some('ₕ'),
+        'i' => Some('ᵢ'),
+        'j' => Some('ⱼ'),
+        'k' => Some('ₖ'),
+        'l' => Some('ₗ'),
+        'm' => Some('ₘ'),
+        'n' => Some('ₙ'),
+        'o' => Some('ₒ'),
+        'p' => Some('ₚ'),
+        'r' => Some('ᵣ'),
+        's' => Some('ₛ'),
+        't' => Some('ₜ'),
+        'u' => Some('ᵤ'),
+        'v' => Some('ᵥ'),
+        'x' => Some('ₓ'),
+        _ => None,
+    }
+}
+
+fn math_command_symbol(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        // Logic, sets & quantifiers
+        "forall" => Some("∀"),
+        "exists" => Some("∃"),
+        "nexists" => Some("∄"),
+        "in" => Some("∈"),
+        "notin" => Some("∉"),
+        "ni" => Some("∋"),
+        "subseteq" => Some("⊆"),
+        "subset" => Some("⊂"),
+        "supseteq" => Some("⊇"),
+        "supset" => Some("⊃"),
+        "cup" => Some("∪"),
+        "cap" => Some("∩"),
+        "setminus" => Some("∖"),
+        "emptyset" | "varnothing" => Some("∅"),
+        "land" | "wedge" => Some("∧"),
+        "lor" | "vee" => Some("∨"),
+        "lnot" | "neg" => Some("¬"),
+        "vdash" => Some("⊢"),
+        "models" => Some("⊨"),
+        "top" => Some("⊤"),
+        "bot" => Some("⊥"),
+        // Big operators & calculus
+        "sum" => Some("∑"),
+        "prod" => Some("∏"),
+        "coprod" => Some("∐"),
+        "int" => Some("∫"),
+        "oint" => Some("∮"),
+        "infty" => Some("∞"),
+        "partial" => Some("∂"),
+        "nabla" => Some("∇"),
+        // Binary operators & relations
+        "cdot" => Some("·"),
+        "times" => Some("×"),
+        "div" => Some("÷"),
+        "pm" => Some("±"),
+        "mp" => Some("∓"),
+        "circ" => Some("∘"),
+        "bullet" => Some("•"),
+        "oplus" => Some("⊕"),
+        "otimes" => Some("⊗"),
+        "leq" | "le" => Some("≤"),
+        "geq" | "ge" => Some("≥"),
+        "neq" | "ne" => Some("≠"),
+        "approx" => Some("≈"),
+        "equiv" => Some("≡"),
+        "sim" => Some("∼"),
+        "simeq" => Some("≃"),
+        "cong" => Some("≅"),
+        "propto" => Some("∝"),
+        // Arrows
+        "Rightarrow" | "implies" => Some("⇒"),
+        "Leftarrow" => Some("⇐"),
+        "Leftrightarrow" | "iff" => Some("⇔"),
+        "leftrightarrow" => Some("↔"),
+        "rightarrow" | "to" => Some("→"),
+        "leftarrow" | "gets" => Some("←"),
+        "mapsto" => Some("↦"),
+        // Delimiters, ellipses & spacing
+        "cdots" | "ldots" | "dots" => Some("…"),
+        "vdots" => Some("⋮"),
+        "ddots" => Some("⋱"),
+        "langle" => Some("⟨"),
+        "rangle" => Some("⟩"),
+        "lfloor" => Some("⌊"),
+        "rfloor" => Some("⌋"),
+        "lceil" => Some("⌈"),
+        "rceil" => Some("⌉"),
+        "quad" | "qquad" => Some(" "),
+        "left" | "right" => Some(""),
+        // Greek letters
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "varepsilon" | "epsilon" => Some("ε"),
+        "zeta" => Some("ζ"),
+        "eta" => Some("η"),
+        "theta" => Some("θ"),
+        "vartheta" => Some("ϑ"),
+        "iota" => Some("ι"),
+        "kappa" => Some("κ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "nu" => Some("ν"),
+        "xi" => Some("ξ"),
+        "pi" => Some("π"),
+        "rho" => Some("ρ"),
+        "sigma" => Some("σ"),
+        "tau" => Some("τ"),
+        "upsilon" => Some("υ"),
+        "varphi" | "phi" => Some("φ"),
+        "chi" => Some("χ"),
+        "psi" => Some("ψ"),
+        "omega" => Some("ω"),
+        "Gamma" => Some("Γ"),
+        "Delta" => Some("Δ"),
+        "Theta" => Some("Θ"),
+        "Lambda" => Some("Λ"),
+        "Xi" => Some("Ξ"),
+        "Pi" => Some("Π"),
+        "Sigma" => Some("Σ"),
+        "Upsilon" => Some("Υ"),
+        "Phi" => Some("Φ"),
+        "Psi" => Some("Ψ"),
+        "Omega" => Some("Ω"),
+        _ => None,
+    }
+}
+
+fn map_mathbb_text(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    for ch in inner.chars() {
+        out.push(match ch {
+            'R' => 'ℝ',
+            'N' => 'ℕ',
+            'Z' => 'ℤ',
+            'Q' => 'ℚ',
+            'C' => 'ℂ',
+            'P' => 'ℙ',
+            'F' => '𝔽',
+            other => other,
+        });
+    }
+    out
+}
+
+/// Converts LaTeX expressions (commands, fractions, roots, superscripts/subscripts)
+/// into readable Unicode typography for inline pills and math cards.
+pub fn render_math_unicode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        if ch == '\\' {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            let next_b = bytes[i + 1];
+            match next_b {
+                b'\\' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b',' | b';' | b':' | b' ' => {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                b'!' => {
+                    i += 2;
+                    continue;
+                }
+                b'{' | b'}' | b'%' | b'$' | b'&' | b'_' | b'#' => {
+                    out.push(next_b as char);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+
+            let mut cmd_end = i + 1;
+            while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                cmd_end += 1;
+            }
+            if cmd_end == i + 1 {
+                let nc = raw[i + 1..].chars().next().unwrap_or(' ');
+                out.push(nc);
+                i += 1 + nc.len_utf8();
+                continue;
+            }
+
+            let cmd = &raw[i + 1..cmd_end];
+            let next_idx = cmd_end;
+            match cmd {
+                "frac" | "dfrac" | "tfrac" => {
+                    if let Some((num, after_num)) = read_math_atom(raw, cmd_end) {
+                        if let Some((den, after_den)) = read_math_atom(raw, after_num) {
+                            let n_conv = wrap_compound_frac_part(&render_math_unicode(&num));
+                            let d_conv = wrap_compound_frac_part(&render_math_unicode(&den));
+                            out.push_str(&format!("{n_conv}/{d_conv}"));
+                            i = after_den;
+                            continue;
+                        }
+                    }
+                }
+                "sqrt" => {
+                    let mut root_prefix = None;
+                    let after_ws = skip_math_ws(bytes, cmd_end);
+                    let mut arg_start = cmd_end;
+                    if bytes.get(after_ws) == Some(&b'[') {
+                        if let Some(close_rel) = raw[after_ws + 1..].find(']') {
+                            root_prefix =
+                                Some(render_math_unicode(&raw[after_ws + 1..after_ws + 1 + close_rel]));
+                            arg_start = after_ws + 1 + close_rel + 1;
+                        }
+                    }
+                    if let Some((inner, after_inner)) = read_math_atom(raw, arg_start) {
+                        let inner_conv = render_math_unicode(&inner);
+                        if let Some(deg) = root_prefix {
+                            let sup_deg: String = deg
+                                .chars()
+                                .filter_map(to_unicode_superscript_char)
+                                .collect();
+                            if !sup_deg.is_empty() && sup_deg.chars().count() == deg.chars().count() {
+                                out.push_str(&sup_deg);
+                            }
+                        }
+                        if inner_conv.chars().count() <= 1 {
+                            out.push_str(&format!("√{inner_conv}"));
+                        } else {
+                            out.push_str(&format!("√({inner_conv})"));
+                        }
+                        i = after_inner;
+                        continue;
+                    }
+                }
+                "mathbb" => {
+                    if let Some((inner, after_inner)) = read_math_atom(raw, cmd_end) {
+                        out.push_str(&map_mathbb_text(&inner));
+                        i = after_inner;
+                        continue;
+                    }
+                }
+                "text" | "textrm" | "operatorname" => {
+                    if let Some((inner, after_inner)) = read_math_braced_group(raw, cmd_end) {
+                        out.push_str(&inner);
+                        i = after_inner;
+                        continue;
+                    }
+                }
+                "mathrm" | "mathbf" | "mathit" | "mathcal" | "mathsf" => {
+                    if let Some((inner, after_inner)) = read_math_braced_group(raw, cmd_end) {
+                        out.push_str(&render_math_unicode(&inner));
+                        i = after_inner;
+                        continue;
+                    }
+                }
+                "begin" | "end" => {
+                    if let Some((_, after_inner)) = read_math_braced_group(raw, cmd_end) {
+                        i = after_inner;
+                        continue;
+                    }
+                }
+                _ => {
+                    if let Some(sym) = math_command_symbol(cmd) {
+                        out.push_str(sym);
+                        // Consume single space right after delimiter/control word when followed by alphanum?
+                        // Preserving spaces avoids fusing adjacent identifiers like `\forall x`.
+                        i = cmd_end;
+                        continue;
+                    }
+                }
+            }
+            // Fallback for unknown commands like \sin, \log, \det
+            out.push_str(cmd);
+            i = next_idx;
+            continue;
+        }
+
+        if ch == '^' || ch == '_' {
+            let is_sup = ch == '^';
+            if let Some((raw_script, after_script)) = read_math_atom(raw, i + 1) {
+                let converted = render_math_unicode(&raw_script);
+                let trimmed = converted.trim();
+                let mapped: String = if is_sup {
+                    trimmed
+                        .chars()
+                        .filter_map(to_unicode_superscript_char)
+                        .collect()
+                } else {
+                    trimmed
+                        .chars()
+                        .filter_map(to_unicode_subscript_char)
+                        .collect()
+                };
+                if !trimmed.is_empty() && mapped.chars().count() == trimmed.chars().count() {
+                    out.push_str(&mapped);
+                } else if trimmed.chars().count() <= 1 {
+                    out.push(ch);
+                    out.push_str(trimmed);
+                } else {
+                    out.push(ch);
+                    out.push('(');
+                    out.push_str(trimmed);
+                    out.push(')');
+                }
+                i = after_script;
+                continue;
+            }
+        }
+
+        if ch == '&' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out.lines()
+        .map(|line| {
+            let mut collapsed = String::with_capacity(line.len());
+            let mut prev_space = false;
+            for c in line.trim().chars() {
+                if c == ' ' {
+                    if !prev_space {
+                        collapsed.push(' ');
+                    }
+                    prev_space = true;
+                } else {
+                    collapsed.push(c);
+                    prev_space = false;
+                }
+            }
+            collapsed
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 fn parse_ordered_list_line(trimmed: &str) -> Option<(String, String)> {
     let dot = trimmed.find(". ")?;
     if dot == 0 || dot > 3 {
@@ -175,15 +640,85 @@ fn parse_ordered_list_line(trimmed: &str) -> Option<(String, String)> {
     Some((num.to_string(), rest.to_string()))
 }
 
+const PENDING_WIKILINK_ID: &str = "cinder_pending_wikilink_click";
+
+pub fn take_clicked_wikilink(ctx: &egui::Context) -> Option<String> {
+    ctx.data_mut(|d| {
+        let id = egui::Id::new(PENDING_WIKILINK_ID);
+        let val = d.get_temp::<String>(id);
+        if val.is_some() {
+            d.remove::<String>(id);
+        }
+        val
+    })
+}
+
 pub fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
+    let body = harness_tools::vault::parse_frontmatter_and_body(input).body;
     let mut blocks = Vec::new();
-    let lines: Vec<&str> = input.lines().collect();
+    let lines: Vec<&str> = body.lines().collect();
     let mut i = 0usize;
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
         if trimmed.is_empty() {
             i += 1;
+            continue;
+        }
+
+        // Display math block: $$ ... $$ or \[ ... \]
+        if let Some(after) = trimmed.strip_prefix("$$") {
+            if let Some(inline_inner) = after.strip_suffix("$$") {
+                if !inline_inner.trim().is_empty() {
+                    blocks.push(MdBlock::MathBlock(inline_inner.trim().to_string()));
+                    i += 1;
+                    continue;
+                }
+            }
+            let mut math_lines = Vec::new();
+            if !after.trim().is_empty() {
+                math_lines.push(after.trim().to_string());
+            }
+            i += 1;
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if let Some(before_close) = lt.strip_suffix("$$") {
+                    if !before_close.trim().is_empty() {
+                        math_lines.push(before_close.trim().to_string());
+                    }
+                    i += 1;
+                    break;
+                }
+                math_lines.push(lines[i].to_string());
+                i += 1;
+            }
+            blocks.push(MdBlock::MathBlock(math_lines.join("\n").trim().to_string()));
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("\\[") {
+            if let Some(inline_inner) = after.strip_suffix("\\]") {
+                blocks.push(MdBlock::MathBlock(inline_inner.trim().to_string()));
+                i += 1;
+                continue;
+            }
+            let mut math_lines = Vec::new();
+            if !after.trim().is_empty() {
+                math_lines.push(after.trim().to_string());
+            }
+            i += 1;
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if let Some(before_close) = lt.strip_suffix("\\]") {
+                    if !before_close.trim().is_empty() {
+                        math_lines.push(before_close.trim().to_string());
+                    }
+                    i += 1;
+                    break;
+                }
+                math_lines.push(lines[i].to_string());
+                i += 1;
+            }
+            blocks.push(MdBlock::MathBlock(math_lines.join("\n").trim().to_string()));
             continue;
         }
 
@@ -358,6 +893,8 @@ pub fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             let nxt = lines[i].trim();
             if nxt.is_empty()
                 || nxt.starts_with("```")
+                || nxt.starts_with("$$")
+                || nxt.starts_with("\\[")
                 || nxt.starts_with("# ")
                 || nxt.starts_with("## ")
                 || nxt.starts_with("### ")
@@ -401,6 +938,11 @@ fn inline_file_badge(token: &str, p: &CinderPalette) -> Option<(&'static str, Co
         "py" => Some(("Py", p.accent)),
         "ts" | "tsx" => Some(("TS", p.accent)),
         "js" | "jsx" => Some(("JS", p.amber)),
+        "rkt" | "scm" => Some(("λ", p.purple)),
+        "java" => Some(("J", p.amber)),
+        "tex" | "typ" => Some(("TeX", p.green)),
+        "ipynb" => Some(("NB", p.accent_hot)),
+        "c" | "cpp" | "h" | "hpp" => Some(("C", p.accent)),
         "md" | "markdown" => Some(("MD", p.green)),
         "toml" | "json" | "yaml" | "yml" => Some(("{}", p.purple)),
         "pdf" => Some(("PDF", p.red)),
@@ -615,7 +1157,7 @@ pub(crate) fn build_inline_layout_job(
                     0.0,
                     egui::TextFormat {
                         font_id: mono_font.clone(),
-                        color: p.accent_hot,
+                        color: p.text,
                         background: p.bg_card,
                         ..Default::default()
                     },
@@ -684,6 +1226,142 @@ pub(crate) fn build_inline_layout_job(
                 );
                 i = end + 1;
                 continue;
+            }
+        }
+
+        // Inline \( ... \) LaTeX math
+        if chars[i] == '\\' && chars.get(i + 1) == Some(&'(') {
+            let mut close_idx = None;
+            let mut j = i + 2;
+            while j + 1 < chars.len() {
+                if chars[j] == '\n' {
+                    break;
+                }
+                if chars[j] == '\\' && chars[j + 1] == ')' {
+                    close_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(ci) = close_idx {
+                let inner: String = chars[i + 2..ci].iter().collect();
+                if !inner.trim().is_empty() {
+                    let rendered = render_math_unicode(&inner);
+                    job.append(
+                        &rendered,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: body_font.clone(),
+                            color: p.text,
+                            background: p.bg_elev,
+                            ..Default::default()
+                        },
+                    );
+                    i = ci + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Inline $...$ LaTeX math (avoiding currency spans like $50 / $100)
+        if chars[i] == '$'
+            && (i == 0 || chars[i - 1] != '\\')
+            && chars.get(i + 1) != Some(&'$')
+            && chars.get(i + 1).map(|c| !c.is_whitespace()).unwrap_or(false)
+        {
+            let mut close_idx = None;
+            let mut j = i + 1;
+            while j < chars.len() {
+                if chars[j] == '\n' {
+                    break;
+                }
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == '$' && j > i + 1 && !chars[j - 1].is_whitespace() {
+                    close_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(ci) = close_idx {
+                let next_is_digit = chars
+                    .get(ci + 1)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false);
+                let inner: String = chars[i + 1..ci].iter().collect();
+                let currency_span =
+                    chars[i + 1].is_ascii_digit() && inner.chars().any(char::is_whitespace);
+                if !next_is_digit && !currency_span {
+                    let rendered = render_math_unicode(&inner);
+                    job.append(
+                        &rendered,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: body_font.clone(),
+                            color: p.text,
+                            background: p.bg_elev,
+                            ..Default::default()
+                        },
+                    );
+                    i = ci + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Obsidian [[wikilink]] / [[target#heading|alias]]
+        if chars[i] == '[' && chars.get(i + 1) == Some(&'[') {
+            let mut close_idx = None;
+            let mut j = i + 2;
+            while j + 1 < chars.len() {
+                if chars[j] == '\n' {
+                    break;
+                }
+                if chars[j] == ']' && chars[j + 1] == ']' {
+                    close_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(ci) = close_idx {
+                let inner: String = chars[i + 2..ci].iter().collect();
+                if let Some((target_note, heading, alias)) =
+                    harness_tools::vault::parse_wikilink_inner(&inner)
+                {
+                    let label = if let Some(al) = alias {
+                        al
+                    } else if let Some(ref h) = heading {
+                        if target_note.is_empty() {
+                            format!("§ {h}")
+                        } else {
+                            format!("{target_note} § {h}")
+                        }
+                    } else {
+                        target_note.clone()
+                    };
+                    let click_target = if target_note.is_empty() {
+                        inner.trim().to_string()
+                    } else {
+                        target_note
+                    };
+                    let start_c = job.text.chars().count();
+                    job.append(
+                        &label,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: body_font.clone(),
+                            color: p.accent,
+                            underline: Stroke::new(1.0_f32, p.accent),
+                            ..Default::default()
+                        },
+                    );
+                    let end_c = job.text.chars().count();
+                    links.push((start_c..end_c, format!("cinder-note://{click_target}")));
+                    i = ci + 2;
+                    continue;
+                }
             }
         }
 
@@ -770,7 +1448,15 @@ pub(crate) fn build_inline_layout_job(
         // Plain segment
         let start = i;
         i += 1;
-        while i < chars.len() && chars[i] != '`' && chars[i] != '*' && chars[i] != '[' {
+        while i < chars.len()
+            && chars[i] != '`'
+            && chars[i] != '*'
+            && chars[i] != '['
+            && chars[i] != '$'
+        {
+            if chars[i] == '\\' && chars.get(i + 1) == Some(&'(') {
+                break;
+            }
             if chars[i] == 'h' && parse_bare_url_end(&chars, i).is_some() {
                 break;
             }
@@ -810,9 +1496,20 @@ fn render_inline_text_with_width(
         if let Some(pos) = resp.hover_pos() {
             if let Some(url) = hit_test_galley_link(&galley, pos - rect.min, &links) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                resp.clone().on_hover_text(format!("Open link: {url}"));
-                if resp.clicked() {
-                    let _ = harness_tools::open_url_safely(url);
+                if let Some(note_target) = url.strip_prefix("cinder-note://") {
+                    resp.clone()
+                        .on_hover_text(format!("Open note: [[{note_target}]]"));
+                    if resp.clicked() {
+                        let target_owned = note_target.to_string();
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new(PENDING_WIKILINK_ID), target_owned);
+                        });
+                    }
+                } else {
+                    resp.clone().on_hover_text(format!("Open link: {url}"));
+                    if resp.clicked() {
+                        let _ = harness_tools::open_url_safely(url);
+                    }
                 }
             }
         }
@@ -821,6 +1518,64 @@ fn render_inline_text_with_width(
 
 fn render_inline_text(ui: &mut egui::Ui, p: &CinderPalette, text: &str, base_color: Color32) {
     render_inline_text_with_width(ui, p, text, base_color, ui.available_width().max(80.0), false);
+}
+
+pub fn build_user_inline_job(
+    p: &CinderPalette,
+    text: &str,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let body_font = egui::FontId::proportional(p.base_font_size);
+    let mono_font = egui::FontId::monospace((p.base_font_size - 1.0).max(11.0));
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            if let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '`') {
+                let slice: String = chars[i + 1..i + 1 + end_rel].iter().collect();
+                job.append(
+                    &format!(" {slice} "),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: mono_font.clone(),
+                        color: p.accent_hot,
+                        background: p.bg_hover,
+                        ..Default::default()
+                    },
+                );
+                i += end_rel + 2;
+                continue;
+            }
+        }
+        let start = i;
+        i += 1;
+        while i < chars.len() && chars[i] != '`' {
+            i += 1;
+        }
+        let slice: String = chars[start..i].iter().collect();
+        job.append(
+            &slice,
+            0.0,
+            egui::TextFormat {
+                font_id: body_font.clone(),
+                color: p.text,
+                ..Default::default()
+            },
+        );
+    }
+    job.wrap.max_width = max_width.max(40.0);
+    job
+}
+
+pub fn render_user_inline_text(
+    ui: &mut egui::Ui,
+    p: &CinderPalette,
+    text: &str,
+    max_width: f32,
+) {
+    let job = build_user_inline_job(p, text, max_width);
+    ui.add(egui::Label::new(job).wrap().selectable(true));
 }
 
 pub fn render_markdown(
@@ -920,6 +1675,13 @@ pub fn render_markdown(
                     });
             }
             MdBlock::Code { lang, code } => {
+                let mut info_parts = lang.trim().splitn(2, char::is_whitespace);
+                let syntax_lang = info_parts.next().unwrap_or("").trim();
+                let explicit_title = info_parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
                 let copy_id = ui.make_persistent_id(("md_code_copy", idx, code.as_str()));
                 let line_count = code.lines().count().max(1);
                 let font_size = (p.base_font_size - 1.0).max(11.0);
@@ -931,134 +1693,254 @@ pub fn render_markdown(
                     .unwrap_or((default_h, false));
                 cur_h = cur_h.clamp(140.0, 960.0);
 
-                Frame::new()
-                    .fill(p.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(Margin::symmetric(12, 8))
+                let code_bg = if p.is_light {
+                    p.bg_sidebar
+                } else {
+                    Color32::from_rgb(12, 13, 17)
+                };
+                let hover_id = ui.make_persistent_id(("md_code_hover", idx, lang.as_str()));
+                let was_hovered = ui.data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
+                let copied = is_copied_recently(ui.ctx(), copy_id);
+
+                let card_resp = Frame::new()
+                    .fill(code_bg)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let tag = if lang.is_empty() { "code" } else { lang.as_str() };
-                            let header_meta = if line_count > 1 {
-                                format!("{tag} · {line_count} lines")
-                            } else {
-                                tag.to_string()
-                            };
-                            ui.label(
-                                egui::RichText::new(header_meta)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(p.muted),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let copied = is_copied_recently(ui.ctx(), copy_id);
-                                let copy_rt = if copied {
-                                    egui::RichText::new("Copied ✓").small().color(p.green)
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        // Top surface header bar (`--c-panel`)
+                        Frame::new()
+                            .fill(p.bg_elev)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius {
+                                nw: 8,
+                                ne: 8,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let left_title = if let Some(t) = explicit_title {
+                                        t.to_string()
+                                    } else {
+                                        let tag = if syntax_lang.is_empty() {
+                                            "code"
+                                        } else {
+                                            syntax_lang
+                                        };
+                                        if line_count > 1 {
+                                            format!("{tag} · {line_count} lines")
+                                        } else {
+                                            tag.to_string()
+                                        }
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(left_title)
+                                            .size(11.5)
+                                            .monospace()
+                                            .color(p.muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let lang_badge_lbl = match syntax_lang
+                                                .to_ascii_lowercase()
+                                                .as_str()
+                                            {
+                                                "" => "Code".to_string(),
+                                                "rs" | "rust" => "Rust".to_string(),
+                                                "py" | "python" => "Python".to_string(),
+                                                "ts" | "typescript" => "TypeScript".to_string(),
+                                                "js" | "javascript" => "JavaScript".to_string(),
+                                                "sh" | "bash" | "zsh" => "Shell".to_string(),
+                                                "json" => "JSON".to_string(),
+                                                "toml" => "TOML".to_string(),
+                                                "yaml" | "yml" => "YAML".to_string(),
+                                                "sql" => "SQL".to_string(),
+                                                "html" => "HTML".to_string(),
+                                                "css" => "CSS".to_string(),
+                                                other => {
+                                                    let mut ch = other.chars();
+                                                    match ch.next() {
+                                                        Some(f) => format!(
+                                                            "{}{}",
+                                                            f.to_ascii_uppercase(),
+                                                            ch.as_str()
+                                                        ),
+                                                        None => "Code".to_string(),
+                                                    }
+                                                }
+                                            };
+                                            Frame::new()
+                                                .fill(p.bg_card)
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(lang_badge_lbl)
+                                                            .size(11.0)
+                                                            .color(p.text),
+                                                    );
+                                                });
+
+                                            if was_hovered || copied {
+                                                let copy_rt = if copied {
+                                                    egui::RichText::new("Copied ✓")
+                                                        .small()
+                                                        .color(p.green)
+                                                } else {
+                                                    egui::RichText::new("Copy").small()
+                                                };
+                                                if ghost_button(ui, p, copy_rt).clicked() {
+                                                    copy_to_clipboard(ui.ctx(), code);
+                                                    mark_copied_feedback(ui.ctx(), copy_id);
+                                                }
+                                                if ghost_button(
+                                                    ui,
+                                                    p,
+                                                    egui::RichText::new("Save As…")
+                                                        .small()
+                                                        .color(p.muted),
+                                                )
+                                                .on_hover_text("Save this code block to disk")
+                                                .clicked()
+                                                {
+                                                    let suggested = infer_code_snippet_filename(
+                                                        syntax_lang,
+                                                        code,
+                                                    );
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(
+                                                            egui::Id::new(
+                                                                "cinder_pending_save_code",
+                                                            ),
+                                                            (suggested, code.clone()),
+                                                        );
+                                                    });
+                                                }
+                                                if natural_h > default_h + 8.0 || user_resized {
+                                                    let is_expanded = cur_h > default_h + 8.0;
+                                                    let toggle_label = if is_expanded {
+                                                        "Collapse"
+                                                    } else {
+                                                        "Expand"
+                                                    };
+                                                    if ghost_button(
+                                                        ui,
+                                                        p,
+                                                        egui::RichText::new(toggle_label)
+                                                            .small()
+                                                            .color(p.muted),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        if is_expanded {
+                                                            cur_h = default_h;
+                                                            user_resized = false;
+                                                        } else {
+                                                            cur_h = natural_h;
+                                                            user_resized = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        Frame::new()
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let needs_v_scroll = natural_h > cur_h + 2.0 || user_resized;
+                                let wrap_w = if wrap_code {
+                                    ui.available_width().max(120.0)
                                 } else {
-                                    egui::RichText::new("Copy").small()
+                                    f32::INFINITY
                                 };
-                                if ghost_button(ui, p, copy_rt).clicked() {
-                                    copy_to_clipboard(ui.ctx(), code);
-                                    mark_copied_feedback(ui.ctx(), copy_id);
-                                }
-                                if ghost_button(
-                                    ui,
-                                    p,
-                                    egui::RichText::new("Save As…").small().color(p.muted),
-                                )
-                                .on_hover_text("Save this code block to disk")
-                                .clicked()
-                                {
-                                    let suggested = infer_code_snippet_filename(lang, code);
-                                    ui.ctx().data_mut(|d| {
-                                        d.insert_temp(
-                                            egui::Id::new("cinder_pending_save_code"),
-                                            (suggested, code.clone()),
+                                let job =
+                                    highlight_code_job_cached(code, syntax_lang, p, wrap_w);
+
+                                if wrap_code {
+                                    if needs_v_scroll {
+                                        let mut scroll = egui::ScrollArea::vertical()
+                                            .id_salt(("code_v", idx))
+                                            .max_height(cur_h);
+                                        if user_resized {
+                                            scroll = scroll.min_scrolled_height(cur_h);
+                                        }
+                                        scroll.show(ui, |ui| {
+                                            if user_resized {
+                                                ui.set_min_height((cur_h - 6.0).max(40.0));
+                                            }
+                                            ui.add(
+                                                egui::Label::new((*job).clone())
+                                                    .wrap()
+                                                    .selectable(true),
+                                            );
+                                        });
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new((*job).clone())
+                                                .wrap()
+                                                .selectable(true),
+                                        );
+                                    }
+                                } else if needs_v_scroll {
+                                    let mut scroll = egui::ScrollArea::both()
+                                        .id_salt(("code_b", idx))
+                                        .max_height(cur_h);
+                                    if user_resized {
+                                        scroll = scroll.min_scrolled_height(cur_h);
+                                    }
+                                    scroll.show(ui, |ui| {
+                                        if user_resized {
+                                            ui.set_min_height((cur_h - 6.0).max(40.0));
+                                        }
+                                        ui.add(
+                                            egui::Label::new((*job).clone()).selectable(true),
                                         );
                                     });
+                                } else {
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt(("code_h", idx))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new((*job).clone()).selectable(true),
+                                            );
+                                        });
                                 }
                                 if natural_h > default_h + 8.0 || user_resized {
-                                    let is_expanded = cur_h > default_h + 8.0;
-                                    let toggle_label = if is_expanded { "Collapse" } else { "Expand" };
-                                    if ghost_button(
+                                    render_vertical_resize_handle(
                                         ui,
                                         p,
-                                        egui::RichText::new(toggle_label).small().color(p.muted),
-                                    )
-                                    .clicked()
-                                    {
-                                        if is_expanded {
-                                            cur_h = default_h;
-                                            user_resized = false;
-                                        } else {
-                                            cur_h = natural_h;
-                                            user_resized = true;
-                                        }
-                                    }
+                                        &mut cur_h,
+                                        &mut user_resized,
+                                        default_h,
+                                        natural_h,
+                                        140.0,
+                                        960.0,
+                                        ("md_code_handle", idx, lang.as_str(), code.len()),
+                                    );
                                 }
                             });
-                        });
-                        ui.separator();
-                        let needs_v_scroll = natural_h > cur_h + 2.0 || user_resized;
-                        let wrap_w = if wrap_code {
-                            ui.available_width().max(120.0)
-                        } else {
-                            f32::INFINITY
-                        };
-                        let job = highlight_code_job_cached(code, lang, p, wrap_w);
-
-                        if wrap_code {
-                            if needs_v_scroll {
-                                let mut scroll = egui::ScrollArea::vertical()
-                                    .id_salt(("code_v", idx))
-                                    .max_height(cur_h);
-                                if user_resized {
-                                    scroll = scroll.min_scrolled_height(cur_h);
-                                }
-                                scroll.show(ui, |ui| {
-                                    if user_resized {
-                                        ui.set_min_height((cur_h - 6.0).max(40.0));
-                                    }
-                                    ui.add(egui::Label::new((*job).clone()).wrap().selectable(true));
-                                });
-                            } else {
-                                ui.add(egui::Label::new((*job).clone()).wrap().selectable(true));
-                            }
-                        } else if needs_v_scroll {
-                            let mut scroll = egui::ScrollArea::both()
-                                .id_salt(("code_b", idx))
-                                .max_height(cur_h);
-                            if user_resized {
-                                scroll = scroll.min_scrolled_height(cur_h);
-                            }
-                            scroll.show(ui, |ui| {
-                                if user_resized {
-                                    ui.set_min_height((cur_h - 6.0).max(40.0));
-                                }
-                                ui.add(egui::Label::new((*job).clone()).selectable(true));
-                            });
-                        } else {
-                            egui::ScrollArea::horizontal()
-                                .id_salt(("code_h", idx))
-                                .show(ui, |ui| {
-                                    ui.add(egui::Label::new((*job).clone()).selectable(true));
-                                });
-                        }
-                        if natural_h > default_h + 8.0 || line_count >= 3 || user_resized {
-                            render_vertical_resize_handle(
-                                ui,
-                                p,
-                                &mut cur_h,
-                                &mut user_resized,
-                                default_h,
-                                natural_h,
-                                140.0,
-                                960.0,
-                                ("md_code_handle", idx, lang.as_str(), code.len()),
-                            );
-                        }
-                    });
-                ui.data_mut(|d| d.insert_temp(size_id, (cur_h, user_resized)));
+                    })
+                    .response;
+                let hovered_now = ui.rect_contains_pointer(card_resp.rect);
+                ui.data_mut(|d| {
+                    d.insert_temp(hover_id, hovered_now);
+                    d.insert_temp(size_id, (cur_h, user_resized));
+                });
             }
             MdBlock::Table { headers, rows } => {
                 let table_avail_w = ui.available_width().max(260.0);
@@ -1153,8 +2035,9 @@ pub fn render_markdown(
                                             ui.horizontal_top(|ui| {
                                                 ui.spacing_mut().item_spacing =
                                                     egui::vec2(0.0, 0.0);
-                                                for c_idx in 0..ncols {
-                                                    let col_w = col_widths[c_idx];
+                                                for (c_idx, &col_w) in
+                                                    col_widths.iter().enumerate().take(ncols)
+                                                {
                                                     let cell_txt = r
                                                         .get(c_idx)
                                                         .map(String::as_str)
@@ -1203,6 +2086,52 @@ pub fn render_markdown(
                                     }
                                 }
                             });
+                    });
+                ui.add_space(4.0);
+            }
+            MdBlock::MathBlock(expr) => {
+                let copy_id = ui.make_persistent_id(("md_math_copy", idx, expr.as_str()));
+                let copied = is_copied_recently(ui.ctx(), copy_id);
+                let rendered = render_math_unicode(expr);
+                Frame::new()
+                    .fill(p.bg_elev)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(rendered)
+                                        .size((p.base_font_size + 1.0).max(14.0))
+                                        .color(p.text),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let copy_rt = if copied {
+                                        egui::RichText::new("Copied ✓")
+                                            .small()
+                                            .color(p.green)
+                                    } else {
+                                        egui::RichText::new("Copy")
+                                            .small()
+                                            .color(p.muted)
+                                    };
+                                    if ghost_button(ui, p, copy_rt)
+                                        .on_hover_text("Copy raw LaTeX expression")
+                                        .clicked()
+                                    {
+                                        copy_to_clipboard(ui.ctx(), expr);
+                                        mark_copied_feedback(ui.ctx(), copy_id);
+                                    }
+                                },
+                            );
+                        });
                     });
                 ui.add_space(4.0);
             }
@@ -1472,11 +2401,11 @@ pub fn highlight_code_job(code: &str, lang: &str, p: &CinderPalette) -> egui::te
                     j += 1;
                     push_span(&mut job, &line[i..j], p.purple, false);
                 } else if is_keyword(word) {
-                    push_span(&mut job, word, p.accent_hot, false);
+                    push_span(&mut job, word, p.purple, false);
                 } else if word.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
                     && word.len() > 1
                 {
-                    push_span(&mut job, word, p.amber, false);
+                    push_span(&mut job, word, p.accent_hot, false);
                 } else {
                     push_span(&mut job, word, p.text, false);
                 }
@@ -1890,5 +2819,66 @@ mod tests {
         let j3 = highlight_code_job_cached(code, "rust", &p, 640.0);
         assert!(!Arc::ptr_eq(&j1, &j3), "different wrap width should rebuild LayoutJob");
         assert_eq!(j3.text, code);
+    }
+
+    #[test]
+    fn renders_wikilinks_and_strips_frontmatter_in_blocks() {
+        let md = "---\ntitle: Spec\ntags: [v7]\n---\n\n# Header\nSee [[Roadmap|The Plan]] and [[Arch#Design]].";
+        let blocks = parse_markdown_blocks(md);
+        assert!(matches!(blocks[0], MdBlock::Heading { level: 1, .. }));
+
+        let p = CinderPalette::from_ui(&harness_store::UiCustomization::default());
+        let (job, links) = build_inline_layout_job(
+            &p,
+            "See [[Roadmap|The Plan]] and [[Arch#Design]].",
+            p.text,
+            600.0,
+            false,
+        );
+        assert!(job.text.contains("The Plan"));
+        assert!(job.text.contains("Arch § Design"));
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].1, "cinder-note://Roadmap");
+        assert_eq!(links[1].1, "cinder-note://Arch");
+    }
+
+    #[test]
+    fn parses_display_and_inline_academic_math_into_unicode() {
+        let blocks = parse_markdown_blocks(
+            "Intro paragraph\n$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$\nNext:\n\\[ x \\in \\mathbb{R} \\]",
+        );
+        assert!(matches!(blocks[0], MdBlock::Paragraph(_)));
+        assert!(matches!(blocks[1], MdBlock::MathBlock(ref s) if s.contains("\\sum")));
+        assert!(matches!(blocks[2], MdBlock::Paragraph(_)));
+        assert!(matches!(blocks[3], MdBlock::MathBlock(ref s) if s.contains("\\in")));
+
+        let pretty = render_math_unicode(
+            r"\forall x \in \mathbb{N}, \sum_{i=1}^{n} i = \frac{n(n+1)}{2}",
+        );
+        for expected in ["∀", "∈", "ℕ", "∑", "₁", "ⁿ"] {
+            assert!(
+                pretty.contains(expected),
+                "missing '{expected}' in converted math: {pretty}"
+            );
+        }
+        for raw_cmd in ["\\forall", "\\frac", "\\mathbb", "\\in"] {
+            assert!(
+                !pretty.contains(raw_cmd),
+                "unexpected raw command '{raw_cmd}' in converted math: {pretty}"
+            );
+        }
+
+        let p = CinderPalette::from_ui(&harness_store::UiCustomization::default());
+        let (job, _) = build_inline_layout_job(
+            &p,
+            "Complexity is $O(n^2)$ and costs $50 or $100.",
+            p.text,
+            600.0,
+            false,
+        );
+        assert!(job.text.contains("O(n²)"), "got {:?}", job.text);
+        assert!(!job.text.contains("$O(n"), "got {:?}", job.text);
+        assert!(job.text.contains("$50"), "got {:?}", job.text);
+        assert!(job.text.contains("$100"), "got {:?}", job.text);
     }
 }

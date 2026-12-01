@@ -1,99 +1,13 @@
-use crate::app_state::{
-    fmt_bytes, ForgeTab, GuiState, MainView, QuotasTabFilter, SettingsTab,
-};
+use crate::app_state::{fmt_bytes, GuiState, ModelsSubTab, QuotasTabFilter};
 use crate::backend::{BackendHandle, KeysPatch};
-use crate::icons::{icon_button, Icon};
+use crate::icons::Icon;
 use crate::theme::{
-    badge, danger_button, empty_state_block, ghost_button, input_frame, pane_header,
-    primary_button, secondary_button, segmented_control, setting_group, underline_tab,
-    CinderPalette,
+    badge, danger_button, empty_state_block, ghost_button, input_frame, primary_button,
+    secondary_button, segmented_control, setting_group, CinderPalette,
 };
 use harness_models::{assess_oom_risk, DownloadStatus, FitTier, OomRiskLevel, VramFitAssessment};
 use harness_store::{ModelQuotaSnapshot, ProviderKind, QuotaTier};
 use std::sync::Arc;
-
-pub fn render_forge_page(
-    _ctx: &egui::Context,
-    ui: &mut egui::Ui,
-    state: &mut GuiState,
-    backend: &Arc<BackendHandle>,
-    p: &CinderPalette,
-    tab: ForgeTab,
-) {
-    let Some(snap) = state.snap.clone() else {
-        ui.centered_and_justified(|ui| ui.spinner());
-        return;
-    };
-
-    // Exact 40px aligned pane header
-    pane_header(ui, p, |ui| {
-        ui.label(
-            egui::RichText::new("Forge & Models")
-                .strong()
-                .color(p.text),
-        );
-        ui.add_space(10.0);
-
-        for (target, lbl) in [
-            (ForgeTab::Vault, "Local Vault"),
-            (ForgeTab::Hub, "Hugging Face"),
-            (ForgeTab::Quotas, "Cloud & Quotas"),
-        ] {
-            if underline_tab(ui, p, tab == target, lbl).clicked() {
-                state.switch_main_view(MainView::Forge(target), true);
-            }
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ghost_button(ui, p, "← Chat").clicked() {
-                state.switch_main_view(MainView::Chat, true);
-            }
-            let target_settings = if tab == ForgeTab::Quotas {
-                SettingsTab::Models
-            } else {
-                SettingsTab::Engine
-            };
-            if icon_button(ui, p, Icon::Gear, false, "Open Forge & Provider Settings").clicked() {
-                state.open_settings(target_settings);
-            }
-            if secondary_button(ui, p, "Rescan").clicked() {
-                backend.refresh_state(true);
-            }
-        });
-    });
-
-    let avail_w = ui.available_width();
-    let col_w = (avail_w - 48.0).clamp(360.0, 1140.0);
-    let side_pad = ((avail_w - col_w) * 0.5).max(24.0);
-
-    egui::ScrollArea::vertical()
-        .id_salt(("forge_page_scroll", format!("{tab:?}")))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                ui.add_space(side_pad);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        match tab {
-                            ForgeTab::Vault => {
-                                render_vault_tab(ui, state, backend, &snap, p);
-                            }
-                            ForgeTab::Hub => {
-                                render_hub_tab(ui, state, backend, &snap, p);
-                            }
-                            ForgeTab::Quotas => {
-                                render_quotas_tab(ui, state, backend, &snap, p);
-                            }
-                        }
-                        ui.add_space(28.0);
-                    },
-                );
-            });
-        });
-}
 
 fn split_model_display_name(name: &str) -> (&str, Option<&str>) {
     if let Some((base, tag)) = name.split_once(" (") {
@@ -397,6 +311,7 @@ fn render_hub_subcard_row(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_left_title_with_badges(
     ui: &mut egui::Ui,
     avail_w: f32,
@@ -434,8 +349,10 @@ fn render_left_title_with_badges(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_local_model_tile(
     ui: &mut egui::Ui,
+    state: &mut GuiState,
     backend: &Arc<BackendHandle>,
     snap: &crate::backend::UiSnapshot,
     p: &CinderPalette,
@@ -443,6 +360,7 @@ fn render_local_model_tile(
     tile_w: f32,
     tile_h: f32,
 ) {
+    let custom_preset = snap.settings.model_launch_presets.get(&m.id);
     let is_active = snap.settings.active_model_id == m.id;
     let is_serving = snap.server_status.running
         && snap
@@ -495,6 +413,16 @@ fn render_local_model_tile(
             label: "Embedding".into(),
             color: p.purple,
             tooltip: None,
+        });
+    }
+    if let Some(pr) = custom_preset {
+        badges.push(ModelTileBadge {
+            label: "Preset".into(),
+            color: p.purple,
+            tooltip: Some(format!(
+                "Custom override: {} ctx · NGL {} · KV {}",
+                pr.ctx_size, pr.gpu_layers, pr.kv_cache_type
+            )),
         });
     }
     let (vram_short, vram_col) = concise_vram_badge(&m.vram_fit, p);
@@ -582,12 +510,34 @@ fn render_local_model_tile(
                         s.active_model_id = id;
                     });
                 }
+                let preset_col = if custom_preset.is_some() { p.purple } else { p.muted };
+                if ghost_button(
+                    ui,
+                    p,
+                    egui::RichText::new("Preset").small().color(preset_col),
+                )
+                .on_hover_text("Configure per-model context, GPU layers, and KV quant preset")
+                .clicked()
+                {
+                    if let Some(pr) = custom_preset {
+                        state.preset_ctx_draft = pr.ctx_size;
+                        state.preset_ngl_draft = pr.gpu_layers;
+                        state.preset_kv_draft = pr.kv_cache_type.clone();
+                        state.preset_temp_draft = pr.temperature;
+                    } else {
+                        state.preset_ctx_draft = snap.settings.local_ctx_size;
+                        state.preset_ngl_draft = snap.settings.local_gpu_layers;
+                        state.preset_kv_draft = snap.settings.local_kv_cache_type.clone();
+                        state.preset_temp_draft = 0.2;
+                    }
+                    state.editing_model_preset_id = Some(m.id.clone());
+                }
             });
         }
     });
 }
 
-fn render_vault_tab(
+pub(crate) fn render_vault_tab(
     ui: &mut egui::Ui,
     state: &mut GuiState,
     backend: &Arc<BackendHandle>,
@@ -627,6 +577,12 @@ fn render_vault_tab(
                         if danger_button(ui, p, "Quench & Free VRAM").clicked() {
                             backend.stop_all_local_models();
                         }
+                        if secondary_button(ui, p, "Benchmark")
+                            .on_hover_text("Measure loopback tok/s and TTFT with a 64-token prompt")
+                            .clicked()
+                        {
+                            backend.benchmark_local_model();
+                        }
                         badge(
                             ui,
                             &format!(
@@ -649,6 +605,34 @@ fn render_vault_tab(
                 egui::ProgressBar::new((vram_used as f32 / vram_total_mb as f32).clamp(0.0, 1.0))
                     .text(format!("{vram_used} / {vram_total_mb} MB VRAM")),
             );
+            if snap.server_status.running {
+                let t = &snap.server_status.telemetry;
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(tps) = t.last_tokens_per_sec {
+                        badge(ui, &format!("{tps:.1} tok/s"), p.green, p.bg_card);
+                    }
+                    if let Some(ttft) = t.last_ttft_ms {
+                        badge(ui, &format!("TTFT {ttft} ms"), p.accent, p.bg_card);
+                    }
+                    if snap.server_status.ctx_size > 0 {
+                        badge(
+                            ui,
+                            &format!("{} ctx", snap.server_status.ctx_size),
+                            p.muted,
+                            p.bg_card,
+                        );
+                    }
+                    if !snap.server_status.kv_cache_type.is_empty() {
+                        badge(
+                            ui,
+                            &format!("KV {}", snap.server_status.kv_cache_type),
+                            p.muted,
+                            p.bg_card,
+                        );
+                    }
+                });
+            }
 
             if let Some(ref err) = snap.server_status.last_error {
                 ui.add_space(8.0);
@@ -668,8 +652,8 @@ fn render_vault_tab(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if secondary_button(ui, p, "Tune Context / NGL").clicked() {
-                                        state.open_settings(SettingsTab::Engine);
+                                    if secondary_button(ui, p, "Rescan GPU & Vault").clicked() {
+                                        backend.refresh_state(true);
                                     }
                                 },
                             );
@@ -764,16 +748,94 @@ fn render_vault_tab(
         "Installed Local Models",
         "Strict Local inference with zero outbound network calls.",
         |ui| {
+            if let Some(edit_id) = state.editing_model_preset_id.clone() {
+                p.subcard_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Per-Model Launch Preset · {edit_id}"))
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_button(ui, p, "Close").clicked() {
+                                state.editing_model_preset_id = None;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Ctx:").small().color(p.muted));
+                        if let Some(c) = segmented_control(
+                            ui,
+                            p,
+                            "preset_ctx_seg",
+                            state.preset_ctx_draft,
+                            &[
+                                (8192, "8k"),
+                                (16384, "16k"),
+                                (32768, "32k"),
+                                (65536, "64k"),
+                            ],
+                        ) {
+                            state.preset_ctx_draft = c;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("KV:").small().color(p.muted));
+                        if let Some(kv) = segmented_control(
+                            ui,
+                            p,
+                            "preset_kv_seg",
+                            state.preset_kv_draft.as_str(),
+                            &[("f16", "f16"), ("q8_0", "q8_0"), ("q4_0", "q4_0")],
+                        ) {
+                            state.preset_kv_draft = kv.into();
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("NGL:").small().color(p.muted));
+                        ui.add(egui::DragValue::new(&mut state.preset_ngl_draft).range(0..=999));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Temp:").small().color(p.muted));
+                        ui.add(
+                            egui::DragValue::new(&mut state.preset_temp_draft)
+                                .range(0.0..=2.0)
+                                .speed(0.05)
+                                .fixed_decimals(2),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, p, "Save Preset").clicked() {
+                            backend.save_model_preset(
+                                edit_id.clone(),
+                                Some(harness_store::LocalModelPreset {
+                                    ctx_size: state.preset_ctx_draft,
+                                    gpu_layers: state.preset_ngl_draft,
+                                    kv_cache_type: state.preset_kv_draft.clone(),
+                                    temperature: state.preset_temp_draft,
+                                }),
+                            );
+                            state.editing_model_preset_id = None;
+                        }
+                        if danger_button(ui, p, "Clear Override").clicked() {
+                            backend.save_model_preset(edit_id.clone(), None);
+                            state.editing_model_preset_id = None;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+            }
+
             if snap.local_models.is_empty() {
                 if empty_state_block(
                     ui,
                     p,
                     Icon::Cpu,
                     "No local GGUF or Ollama models found",
-                    "Browse Hugging Face to download models or configure your Model Vault directory in Settings.",
+                    "Browse Hugging Face to download models or configure your Model Vault directory below.",
                     Some("Browse Hugging Face"),
                 ) {
-                    state.switch_main_view(MainView::Forge(ForgeTab::Hub), true);
+                    state.models_sub_tab = ModelsSubTab::Hub;
                 }
             } else {
                 let (cols, tile_w, tile_h, gap) = model_tile_grid_layout(ui.available_width());
@@ -787,6 +849,7 @@ fn render_vault_tab(
                         for m in row_models {
                             render_local_model_tile(
                                 ui,
+                                state,
                                 backend,
                                 snap,
                                 p,
@@ -800,66 +863,9 @@ fn render_vault_tab(
             }
         },
     );
-
-    ui.add_space(16.0);
-
-    // 3. Quiet Vault & Runtime Summary Bar (single-source-of-truth pointer to Settings)
-    p.card_frame().show(ui, |ui| {
-        let w = ui.available_width();
-        ui.set_width(w);
-        ui.allocate_ui_with_layout(
-            egui::vec2(w, 38.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if secondary_button(ui, p, "Configure Vault & llama-server in Settings →")
-                    .clicked()
-                {
-                    state.open_settings(SettingsTab::Engine);
-                }
-                let left_w = ui.available_width().max(80.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_w, 38.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_clip_rect(
-                            ui.available_rect_before_wrap().intersect(ui.clip_rect()),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "Model Vault: {}",
-                                    snap.settings.model_vault_dir
-                                ))
-                                .small()
-                                .color(p.text),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&snap.settings.model_vault_dir);
-                        let eng = if snap.engine_status.llama_server_installed {
-                            "llama-server: Ready"
-                        } else {
-                            "llama-server: Not Installed"
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "{eng} · Ctx {} · NGL {}",
-                                    snap.settings.local_ctx_size, snap.settings.local_gpu_layers
-                                ))
-                                .small()
-                                .color(p.muted),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-            },
-        );
-    });
 }
 
-fn render_hub_tab(
+pub(crate) fn render_hub_tab(
     ui: &mut egui::Ui,
     state: &mut GuiState,
     backend: &Arc<BackendHandle>,
@@ -1263,7 +1269,7 @@ fn render_hub_tab(
     }
 }
 
-fn render_quotas_tab(
+pub(crate) fn render_quotas_tab(
     ui: &mut egui::Ui,
     state: &mut GuiState,
     backend: &Arc<BackendHandle>,
@@ -1294,10 +1300,8 @@ fn render_quotas_tab(
                     if primary_button(ui, p, "Probe All Providers").clicked() {
                         backend.save_keys(KeysPatch::default(), true);
                     }
-                    if secondary_button(ui, p, "Manage API Keys & Aliases in Settings →")
-                        .clicked()
-                    {
-                        state.open_settings(SettingsTab::Models);
+                    if secondary_button(ui, p, "API Keys & Aliases →").clicked() {
+                        state.models_sub_tab = ModelsSubTab::Providers;
                     }
                 });
             });
@@ -1339,10 +1343,10 @@ fn render_quotas_tab(
                     p,
                     Icon::Key,
                     "No cloud quotas tracked yet",
-                    "Configure API credentials in Settings -> Models & Keys to track live quotas.",
-                    Some("Open Models & Keys Settings"),
+                    "Configure API credentials under Providers & Keys to track live quotas.",
+                    Some("Configure API Keys"),
                 )
-                .then(|| state.open_settings(SettingsTab::Models));
+                .then(|| state.models_sub_tab = ModelsSubTab::Providers);
             } else {
                 let (avail_list, paid_list, unavail_list) =
                     partition_quotas_tab(&snap.cloud_quotas);
@@ -1365,11 +1369,114 @@ fn render_quotas_tab(
                 }
                 ui.add_space(10.0);
 
-                let active_bucket: Vec<&ModelQuotaSnapshot> = match state.quotas_filter {
+                let active_bucket_all: Vec<&ModelQuotaSnapshot> = match state.quotas_filter {
                     QuotasTabFilter::Available => avail_list,
                     QuotasTabFilter::Paid => paid_list,
                     QuotasTabFilter::Unreachable => unavail_list,
                 };
+
+                const QUOTAS_VENDORS: &[(&str, &str)] = &[
+                    ("anthropic", "Anthropic"),
+                    ("openai", "OpenAI"),
+                    ("google", "Google"),
+                    ("deepseek", "DeepSeek"),
+                    ("xai", "xAI"),
+                    ("qwen", "Qwen"),
+                    ("meta", "Meta"),
+                    ("mistral", "Mistral"),
+                    ("other", "Other"),
+                ];
+                let mut q_vendor_chips: Vec<(&str, &str)> = vec![("all", "All")];
+                for &(vk, vl) in QUOTAS_VENDORS {
+                    if active_bucket_all.iter().any(|q| {
+                        crate::app_state::classify_model_vendor(&q.model_id, q.provider).0 == vk
+                    }) {
+                        q_vendor_chips.push((vk, vl));
+                    }
+                }
+                if state.quotas_vendor_filter != "all"
+                    && !q_vendor_chips
+                        .iter()
+                        .any(|&(k, _)| k == state.quotas_vendor_filter)
+                {
+                    state.quotas_vendor_filter = "all".into();
+                }
+
+                if !active_bucket_all.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let search_w = (ui.available_width() * 0.34).clamp(160.0, 280.0);
+                        ui.allocate_ui(egui::vec2(search_w, 28.0), |ui| {
+                            input_frame(p, false).show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.quotas_search)
+                                        .hint_text("Search quota models (claude, gpt, gemini)...")
+                                        .desired_width(f32::INFINITY)
+                                        .frame(false),
+                                );
+                            });
+                        });
+                        if q_vendor_chips.len() > 2 {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("quotas_vendor_chips_scroll")
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for &(vk, vl) in &q_vendor_chips {
+                                            let active = state.quotas_vendor_filter == vk;
+                                            let rt = egui::RichText::new(vl)
+                                                .small()
+                                                .color(if active { p.text } else { p.muted });
+                                            let fr = egui::Frame::new()
+                                                .fill(if active { p.accent_soft } else { p.bg_card })
+                                                .stroke(if active {
+                                                    egui::Stroke::new(1.0_f32, p.accent)
+                                                } else {
+                                                    egui::Stroke::new(1.0_f32, p.border)
+                                                })
+                                                .corner_radius(egui::CornerRadius::same(6))
+                                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                                .show(ui, |ui| {
+                                                    ui.add(egui::Label::new(rt).selectable(false))
+                                                });
+                                            let resp = ui.interact(
+                                                fr.response.rect,
+                                                ui.id().with(("quotas_vchip", vk)),
+                                                egui::Sense::click(),
+                                            );
+                                            if resp.hovered() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if resp.clicked() {
+                                                state.quotas_vendor_filter = vk.into();
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
+                let q_needle = state.quotas_search.trim().to_ascii_lowercase();
+                let active_bucket: Vec<&ModelQuotaSnapshot> = active_bucket_all
+                    .into_iter()
+                    .filter(|q| {
+                        let (vk, vl) =
+                            crate::app_state::classify_model_vendor(&q.model_id, q.provider);
+                        let vendor_ok = state.quotas_vendor_filter == "all"
+                            || vk == state.quotas_vendor_filter;
+                        let search_ok = q_needle.is_empty()
+                            || q.model_id.to_ascii_lowercase().contains(&q_needle)
+                            || q.display_name.to_ascii_lowercase().contains(&q_needle)
+                            || vk.contains(&q_needle)
+                            || vl.to_ascii_lowercase().contains(&q_needle);
+                        vendor_ok && search_ok
+                    })
+                    .collect();
 
                 if active_bucket.is_empty() {
                     let (title, hint) = match state.quotas_filter {

@@ -4,18 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaTier {
+    #[default]
     GoogleAiPro,
     FreeTier,
     Custom,
-}
-
-impl Default for QuotaTier {
-    fn default() -> Self {
-        Self::GoogleAiPro
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,7 +149,7 @@ pub struct ModelQuotaSnapshot {
     pub requires_payment: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ApiKeys {
     pub gemini_api_key: String,
     pub anthropic_api_key: String,
@@ -165,31 +160,30 @@ pub struct ApiKeys {
     pub brave_search_api_key: String,
 }
 
-impl Default for ApiKeys {
-    fn default() -> Self {
-        Self {
-            gemini_api_key: String::new(),
-            anthropic_api_key: String::new(),
-            openrouter_api_key: String::new(),
-            openai_compat_base_url: String::new(),
-            openai_compat_api_key: String::new(),
-            huggingface_token: String::new(),
-            brave_search_api_key: String::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceEntry {
     pub id: String,
     pub name: String,
     pub path: String,
     pub is_uni_project: bool,
+    #[serde(default)]
+    pub uni_course_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyPosture {
+    #[default]
+    Adaptive,
+    Tutor,
+    CoSolver,
+    ExamPrep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
+    #[default]
     Auto,
     Chat,
     Plan,
@@ -198,24 +192,13 @@ pub enum AgentMode {
     Compare,
 }
 
-impl Default for AgentMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskTier {
     SafeReadOnly,
+    #[default]
     WorkspaceMutation,
     HighRiskDestructive,
-}
-
-impl Default for RiskTier {
-    fn default() -> Self {
-        Self::WorkspaceMutation
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +239,15 @@ pub enum FallbackPolicy {
     Ask,
     AutoChain,
     Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudOutsourcingPolicy {
+    Manual,
+    Assisted,
+    #[default]
+    Autonomous,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -552,6 +544,9 @@ pub struct UiCustomization {
     pub enabled_modules: Vec<String>,
     #[serde(default = "default_thinking_effort")]
     pub thinking_effort: String,
+    /// Whether the 3-step first-run onboarding wizard has been completed or dismissed.
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 impl Default for UiCustomization {
@@ -567,6 +562,7 @@ impl Default for UiCustomization {
             custom_system_prompt: String::new(),
             enabled_modules: default_enabled_modules(),
             thinking_effort: default_thinking_effort(),
+            onboarding_completed: true,
         }
     }
 }
@@ -640,6 +636,12 @@ pub struct AppSettings {
     /// Ask before switching (default), Auto-switch along user's chain, or Strict (never switch).
     #[serde(default)]
     pub fallback_policy: FallbackPolicy,
+    /// Controls when local models automatically outsource heavy/stalled work to cloud models in Hybrid Mode.
+    #[serde(default)]
+    pub cloud_outsourcing_policy: CloudOutsourcingPolicy,
+    /// Preferred study behavior inside Uni workspaces or attached exercise PDFs.
+    #[serde(default)]
+    pub uni_study_posture: StudyPosture,
     /// User-ordered fallback model IDs tried in order when a primary model fails.
     #[serde(default)]
     pub fallback_chain: Vec<String>,
@@ -652,6 +654,42 @@ pub struct AppSettings {
     /// Normalized workspace folder paths explicitly trusted for automatic repo instruction loading.
     #[serde(default)]
     pub trusted_workspaces: Vec<String>,
+    /// Keep persistent memory (`USER.md` & `MEMORY.md`) local-only (omit from cloud models).
+    #[serde(default)]
+    pub local_only_memory: bool,
+    /// Require user review in Memory Inbox before agent memory writes apply to disk (ON by default).
+    #[serde(default = "default_true")]
+    pub memory_require_approval: bool,
+    /// Opt-in dense local embedding vectors for workspace RAG (loopback llama-server / Ollama).
+    #[serde(default)]
+    pub rag_enable_embeddings: bool,
+    /// Preferred local embedding model ID when `rag_enable_embeddings` is enabled.
+    #[serde(default)]
+    pub rag_embedding_model: String,
+    /// Global kill-switch / pause toggle for scheduled background automations.
+    #[serde(default)]
+    pub automations_paused: bool,
+    /// Fire an optional Windows desktop toast when a scheduled automation finishes.
+    #[serde(default)]
+    pub automations_windows_toast: bool,
+    /// KV-cache quantization passed to local llama-server ("f16", "q8_0", or "q4_0").
+    #[serde(default = "default_kv_cache_type")]
+    pub local_kv_cache_type: String,
+    /// Per-model local launch parameter overrides keyed by model ID.
+    #[serde(default)]
+    pub model_launch_presets: std::collections::BTreeMap<String, LocalModelPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalModelPreset {
+    pub ctx_size: u32,
+    pub gpu_layers: i32,
+    pub kv_cache_type: String,
+    pub temperature: f32,
+}
+
+fn default_kv_cache_type() -> String {
+    "q8_0".to_string()
 }
 
 pub fn normalize_workspace_trust_key(path: &Path) -> String {

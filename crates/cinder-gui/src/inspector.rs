@@ -400,12 +400,97 @@ pub fn render_inspector_view(
                                             );
                                         });
                                         if !f.diff.trim().is_empty() {
-                                            render_diff(
-                                                ui,
-                                                p,
-                                                &f.diff,
-                                                &format!("{}_{}", cp.id, f.rel_path),
-                                            );
+                                            let hunks =
+                                                harness_core::parse_unified_diff_hunks(&f.diff);
+                                            if f.status == FileChangeStatus::PendingReview
+                                                && !hunks.is_empty()
+                                            {
+                                                for hunk in &hunks {
+                                                    ui.add_space(4.0);
+                                                    p.subcard_frame().show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(&hunk.header)
+                                                                    .small()
+                                                                    .monospace()
+                                                                    .color(p.muted),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if ghost_button(
+                                                                        ui,
+                                                                        p,
+                                                                        egui::RichText::new(
+                                                                            "Revert Hunk",
+                                                                        )
+                                                                        .small()
+                                                                        .color(p.amber),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        backend
+                                                                            .checkpoint_hunk_action(
+                                                                                sess.id.clone(),
+                                                                                cp.id.clone(),
+                                                                                f.rel_path.clone(),
+                                                                                hunk.index,
+                                                                                true,
+                                                                            );
+                                                                    }
+                                                                    if ghost_button(
+                                                                        ui,
+                                                                        p,
+                                                                        egui::RichText::new(
+                                                                            "Accept Hunk",
+                                                                        )
+                                                                        .small()
+                                                                        .color(p.green),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        backend
+                                                                            .checkpoint_hunk_action(
+                                                                                sess.id.clone(),
+                                                                                cp.id.clone(),
+                                                                                f.rel_path.clone(),
+                                                                                hunk.index,
+                                                                                false,
+                                                                            );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                        let mut hunk_diff = String::with_capacity(
+                                                            hunk.header.len() + 64,
+                                                        );
+                                                        hunk_diff.push_str(&hunk.header);
+                                                        hunk_diff.push('\n');
+                                                        for l in &hunk.lines {
+                                                            hunk_diff.push_str(l);
+                                                            hunk_diff.push('\n');
+                                                        }
+                                                        render_diff(
+                                                            ui,
+                                                            p,
+                                                            &hunk_diff,
+                                                            &format!(
+                                                                "{}_{}_h{}",
+                                                                cp.id, f.rel_path, hunk.index
+                                                            ),
+                                                        );
+                                                    });
+                                                }
+                                            } else {
+                                                render_diff(
+                                                    ui,
+                                                    p,
+                                                    &f.diff,
+                                                    &format!("{}_{}", cp.id, f.rel_path),
+                                                );
+                                            }
                                         }
                                     }
                                 });
@@ -416,7 +501,7 @@ pub fn render_inspector_view(
                 }
             }
 
-            StageTab::Editor => {}
+            StageTab::Editor | StageTab::Graph => {}
         });
 }
 

@@ -67,9 +67,9 @@ pub fn split_command_line(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = raw.trim().chars().peekable();
+    let chars = raw.trim().chars();
 
-    while let Some(c) = chars.next() {
+    for c in chars {
         match quote {
             Some(q) => {
                 if c == q {

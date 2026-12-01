@@ -1,17 +1,17 @@
 use crate::app_state::{
-    fmt_bytes, fmt_rel_age, norm_path, CustomTab, ForgeTab, GuiState, MainView, PromptModal,
-    SettingsTab, StageTab,
+    fmt_bytes, fmt_rel_age, norm_path, AutomationsSubTab, GuiState, ModelsSubTab, PromptModal,
+    SettingsTab, SidebarTab, WorkspaceFocus,
 };
 use crate::backend::{BackendHandle, FolderPickTarget};
 use crate::icons::{draw_icon, icon_button, icon_button_enabled, Icon};
 use crate::theme::{
     copy_to_clipboard, danger_button, draw_cinder_flame, draw_cinder_orb_animated,
-    draw_working_indicator, ghost_button, input_frame, nav_row_with_icon, secondary_button,
-    toggle_switch, CinderPalette,
+    draw_working_indicator, floating_pill_frame, ghost_button, input_frame, secondary_button,
+    segmented_control, toggle_switch, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use harness_net::PrivacyMode;
-use harness_store::WorkspaceEntry;
+use harness_store::{StudyPosture, WorkspaceEntry};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +60,33 @@ pub fn render_topbar(
         .min()
         .unwrap_or(100);
 
+    let active_sess = snap.active_session.as_ref();
+    let is_standalone = active_sess
+        .map(|s| s.workspace_path.trim().is_empty())
+        .unwrap_or(false);
+    let ws_label = if is_standalone {
+        "One-Off".to_string()
+    } else if let Some(sess) = active_sess {
+        snap.workspaces
+            .iter()
+            .find(|w| norm_path(&w.path) == norm_path(&sess.workspace_path))
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| {
+                PathBuf::from(&sess.workspace_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Workspace")
+                    .to_string()
+            })
+    } else {
+        "Cinder".to_string()
+    };
+    let sess_title = active_sess
+        .map(|s| s.title.as_str())
+        .unwrap_or("New Conversation");
+    let gpu = snap.hardware.gpus.first();
+    let vram_used_gb = gpu.map(|g| g.vram_used_mb as f32 / 1024.0).unwrap_or(0.0);
+
     ui.scope(|ui| {
         let vis = &mut ui.style_mut().visuals;
         vis.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -79,77 +106,83 @@ pub fn render_topbar(
             #[cfg(target_os = "macos")]
             ui.add_space(74.0);
 
-            // Top-left Cinder Glowing Orb (static at rest for zero idle GPU load, animated when working)
-            let (orb_rect, orb_resp) =
-                ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
-            if orb_resp.hovered() {
-                ui.painter()
-                    .rect_filled(orb_rect, CornerRadius::same(6), p.bg_hover);
+            // Floating Workspace & Session Capsule (left-click toggles drawer, right-click opens session actions)
+            let capsule_active = state.show_sidebar && !state.show_settings_modal;
+            let cap_resp = floating_pill_frame(p, capsule_active)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (orb_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                        if state.is_busy() {
+                            draw_cinder_orb_animated(ui, orb_rect.center(), 7.0, p);
+                        } else {
+                            draw_cinder_flame(ui.painter(), orb_rect.center(), 7.0, p);
+                        }
+                        ui.label(
+                            egui::RichText::new(&ws_label)
+                                .small()
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(egui::RichText::new("·").small().color(p.muted));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(sess_title)
+                                    .small()
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        );
+                        ui.set_max_width(230.0);
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if cap_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if state.is_busy() {
-                draw_cinder_orb_animated(ui, orb_rect.center(), 9.0, p);
-            } else {
-                draw_cinder_flame(ui.painter(), orb_rect.center(), 9.0, p);
-            }
-            if orb_resp
-                .on_hover_text(format!(
-                    "Cinder v{} — Local Agentic IDE & Model Forge\nClick to return to Chat",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .clicked()
-            {
-                state.switch_main_view(MainView::Chat, true);
-            }
-
-            ui.menu_button("Cinder", |ui| {
+            let cap_resp = cap_resp.on_hover_text(format!(
+                "Toggle Chats & Files Drawer ({MOD_KEY}+B) · Right-click for session actions"
+            ));
+            cap_resp.context_menu(|ui| {
+                if let Some(sess) = active_sess {
+                    let has_messages = !sess.messages.is_empty();
+                    if has_messages && ui.button("Compact Context (/compact)").clicked() {
+                        backend.compact_chat(sess.id.clone());
+                        ui.close_menu();
+                    }
+                    if has_messages && ui.button("Export Markdown transcript").clicked() {
+                        copy_to_clipboard(ctx, &crate::chat::format_session_markdown(sess));
+                        state.set_toast("Copied Markdown transcript to clipboard.", false);
+                        ui.close_menu();
+                    }
+                    if has_messages {
+                        ui.separator();
+                    }
+                    if is_standalone && !snap.workspaces.is_empty() {
+                        ui.menu_button("Attach to Project", |ui| {
+                            for ws in &snap.workspaces {
+                                if ui.button(&ws.name).clicked() {
+                                    backend.move_session_to_workspace(
+                                        sess.id.clone(),
+                                        Some(ws.path.clone()),
+                                    );
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
+                }
                 if ui.button("+ New Conversation").clicked() {
                     backend.create_session(None, None);
-                    state.switch_main_view(MainView::Chat, true);
                     ui.close_menu();
                 }
                 if ui.button("New One-Off Conversation").clicked() {
                     backend.create_standalone_session(None);
-                    state.switch_main_view(MainView::Chat, true);
                     ui.close_menu();
                 }
-                if ui
-                    .button(format!("Command Palette ({MOD_KEY}+K)"))
-                    .clicked()
-                {
-                    state.show_cmd_palette = true;
-                    ui.close_menu();
-                }
-                if ui.button(format!("Settings ({MOD_KEY}+,)")).clicked() {
-                    state.open_settings(state.settings_tab);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Automations").clicked() {
-                    state.switch_main_view(MainView::Automations, true);
-                    ui.close_menu();
-                }
-                if ui.button("Forge & Models").clicked() {
-                    state.switch_main_view(MainView::Forge(ForgeTab::Vault), true);
-                    ui.close_menu();
-                }
-                if ui.button("Customizations").clicked() {
-                    state.switch_main_view(MainView::Customizations(CustomTab::Plugins), true);
-                    ui.close_menu();
-                }
-                if srv_running {
-                    ui.separator();
-                    if ui
-                        .button(egui::RichText::new("Quench Local VRAM").color(p.red))
-                        .clicked()
-                    {
-                        backend.stop_all_local_models();
-                        ui.close_menu();
-                    }
-                }
-            });
-
-            ui.menu_button("Workspace", |ui| {
                 if ui.button("Open Project Folder...").clicked() {
                     backend.open_folder_picker(
                         FolderPickTarget::Workspace,
@@ -157,107 +190,194 @@ pub fn render_topbar(
                     );
                     ui.close_menu();
                 }
-                if ui
-                    .button(format!("Toggle File Explorer ({MOD_KEY}+Shift+E)"))
-                    .clicked()
-                {
-                    state.main_view = MainView::Chat;
-                    state.show_settings_modal = false;
-                    state.show_explorer = !state.show_explorer;
-                    ui.close_menu();
-                }
-                if ui.button("Workspace Rules & Projects").clicked() {
-                    state.switch_main_view(MainView::Customizations(CustomTab::Rules), true);
-                    ui.close_menu();
-                }
-                if ui.button("Refresh Workspace").clicked() {
-                    backend.refresh_state(false);
-                    ui.close_menu();
-                }
             });
-
-            ui.menu_button("View", |ui| {
-                if ui
-                    .button(format!("Toggle Sidebar ({MOD_KEY}+B)"))
-                    .clicked()
-                {
+            if cap_resp.clicked() {
+                if state.show_settings_modal {
+                    state.return_to_workspace();
+                    state.show_sidebar = true;
+                } else {
                     state.show_sidebar = !state.show_sidebar;
-                    ui.close_menu();
                 }
-                if ui
-                    .button(format!("Toggle Coding Stage ({MOD_KEY}+E)"))
-                    .clicked()
-                {
-                    state.main_view = MainView::Chat;
-                    state.show_settings_modal = false;
-                    state.show_workbench = !state.show_workbench;
-                    ui.close_menu();
-                }
-                if ui
-                    .button(format!("Toggle File Explorer ({MOD_KEY}+Shift+E)"))
-                    .clicked()
-                {
-                    state.main_view = MainView::Chat;
-                    state.show_settings_modal = false;
-                    state.show_explorer = !state.show_explorer;
-                    ui.close_menu();
-                }
-                if ui
-                    .button(format!("Toggle Terminal ({MOD_KEY}+`)"))
-                    .clicked()
-                {
-                    state.show_terminal = !state.show_terminal;
-                    if state.show_terminal {
-                        state.open_stage_tab(StageTab::Editor);
-                    }
-                    ui.close_menu();
-                }
-                ui.separator();
-                ui.menu_button("Theme", |ui| {
-                    for (k, l) in [
-                        ("cinder_forge", "Cinder Slate Dark"),
-                        ("singularity_obsidian", "Obsidian Classic"),
-                        ("nordic_slate", "Nordic Slate"),
-                        ("paper_light", "Paper Light"),
-                    ] {
-                        if ui
-                            .selectable_label(snap.settings.ui.theme == k, l)
-                            .clicked()
-                        {
-                            let mut next_ui = snap.settings.ui.clone();
-                            next_ui.theme = k.into();
-                            backend.save_ui_and_orch(Some(next_ui), None);
-                            ui.close_menu();
-                        }
-                    }
-                });
-            });
+            }
 
-            // Right-side controls + draggable spacer + browser-style download progress pill
+            if !state.show_settings_modal {
+                let can_back = state.nav_idx > 0;
+                let can_fwd =
+                    state.nav_idx >= 0 && (state.nav_idx + 1) < state.session_history.len() as isize;
+                if can_back
+                    && icon_button_enabled(ui, p, Icon::ArrowLeft, false, true, "Previous Chat")
+                        .clicked()
+                {
+                    state.navigate_history(-1, backend);
+                }
+                if can_fwd
+                    && icon_button_enabled(ui, p, Icon::ArrowRight, false, true, "Next Chat")
+                        .clicked()
+                {
+                    state.navigate_history(1, backend);
+                }
+
+                // Floating Stage Capsule
+                let stage_active = state.show_workbench;
+                let stage_resp = floating_pill_frame(p, stage_active)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (sr, _) = ui.allocate_exact_size(
+                                egui::vec2(13.0, 13.0),
+                                egui::Sense::hover(),
+                            );
+                            draw_icon(
+                                ui.painter(),
+                                sr,
+                                Icon::PanelRight,
+                                if stage_active { p.accent_hot } else { p.muted },
+                            );
+                            ui.label(
+                                egui::RichText::new("Stage")
+                                    .small()
+                                    .color(if stage_active { p.text } else { p.muted }),
+                            );
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if stage_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if stage_resp
+                    .on_hover_text(format!("Toggle Coding Stage ({MOD_KEY}+E)"))
+                    .clicked()
+                {
+                    state.toggle_workbench();
+                }
+
+                if state.show_workbench {
+                    let focus_lbl = if state.workspace_focus == WorkspaceFocus::Stage {
+                        "Chat Focus"
+                    } else {
+                        "Focus Stage"
+                    };
+                    if ghost_button(
+                        ui,
+                        p,
+                        egui::RichText::new(focus_lbl).small().color(p.muted),
+                    )
+                    .on_hover_text(format!(
+                        "Swap center canvas between Chat and Stage ({MOD_KEY}+Shift+W)"
+                    ))
+                    .clicked()
+                    {
+                        state.toggle_workspace_focus();
+                    }
+                }
+
+                // Uni Mode & Study Posture pills
+                let active_ws_entry = active_sess.and_then(|sess| {
+                    let s_norm = norm_path(&sess.workspace_path);
+                    (!s_norm.is_empty()).then(|| {
+                        snap.workspaces
+                            .iter()
+                            .find(|w| norm_path(&w.path) == s_norm)
+                    })?
+                });
+                let is_uni_ws = active_ws_entry.map(|w| w.is_uni_project).unwrap_or(false);
+                let has_pdf_attached = state
+                    .attached_files
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().ends_with(".pdf"))
+                    || state
+                        .attached_media
+                        .iter()
+                        .any(|m| m.mime_type == "application/pdf");
+
+                let uni_resp = floating_pill_frame(p, is_uni_ws || has_pdf_attached)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                egui::RichText::new("Uni")
+                                    .small()
+                                    .color(if is_uni_ws || has_pdf_attached {
+                                        p.accent_hot
+                                    } else {
+                                        p.muted
+                                    }),
+                            );
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if uni_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if uni_resp
+                    .on_hover_text(if is_standalone {
+                        "Attach an exercise PDF in chat to trigger Uni Sheet Mode automatically"
+                    } else if is_uni_ws {
+                        "Uni & Study Mode active for this folder — click to turn off"
+                    } else {
+                        "Enable Uni & Study Mode for this course folder"
+                    })
+                    .clicked()
+                {
+                    if let Some(ws) = active_ws_entry {
+                        backend.set_workspace_uni_mode(ws.path.clone(), !ws.is_uni_project);
+                    } else {
+                        state.set_toast(
+                            "Drop an exercise PDF or open a course folder to activate Uni Mode.",
+                            false,
+                        );
+                    }
+                }
+
+                if is_uni_ws || has_pdf_attached {
+                    let (posture_lbl, next_posture) = match snap.settings.uni_study_posture {
+                        StudyPosture::Adaptive => ("Adaptive", StudyPosture::Tutor),
+                        StudyPosture::Tutor => ("Tutor", StudyPosture::CoSolver),
+                        StudyPosture::CoSolver => ("Co-Solver", StudyPosture::ExamPrep),
+                        StudyPosture::ExamPrep => ("Exam", StudyPosture::Adaptive),
+                    };
+                    if ghost_button(
+                        ui,
+                        p,
+                        egui::RichText::new(posture_lbl).small().color(p.accent),
+                    )
+                    .on_hover_text("Click to cycle Uni Study Posture: Adaptive -> Tutor -> Co-Solver -> Exam")
+                    .clicked()
+                    {
+                        backend.update_settings(move |s| {
+                            s.uni_study_posture = next_posture;
+                        });
+                    }
+                }
+            }
+
+            // Right-side controls + centered Ctrl+K Omni Capsule + OS window drag spacers
             let rest_w = ui.available_width().max(1.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(rest_w, 24.0),
+                egui::vec2(rest_w, 28.0),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
                     #[cfg(not(target_os = "macos"))]
                     {
                         // Window Close button
                         let (close_rect, close_resp) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
                         if close_resp.hovered() {
                             ui.painter().rect_filled(
                                 close_rect,
-                                CornerRadius::same(5),
+                                CornerRadius::same(7),
                                 Color32::from_rgb(196, 43, 43),
                             );
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         draw_icon(
                             ui.painter(),
-                            egui::Rect::from_center_size(close_rect.center(), egui::vec2(15.0, 15.0)),
+                            egui::Rect::from_center_size(close_rect.center(), egui::vec2(14.0, 14.0)),
                             Icon::Close,
                             if close_resp.hovered() {
                                 Color32::WHITE
@@ -271,15 +391,15 @@ pub fn render_topbar(
 
                         // Window Maximize / Restore button
                         let (max_rect, max_resp) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
                         if max_resp.hovered() {
                             ui.painter()
-                                .rect_filled(max_rect, CornerRadius::same(5), p.bg_hover);
+                                .rect_filled(max_rect, CornerRadius::same(7), p.bg_hover);
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         draw_icon(
                             ui.painter(),
-                            egui::Rect::from_center_size(max_rect.center(), egui::vec2(15.0, 15.0)),
+                            egui::Rect::from_center_size(max_rect.center(), egui::vec2(14.0, 14.0)),
                             Icon::WindowMaximize,
                             if max_resp.hovered() { p.text } else { p.muted },
                         );
@@ -292,15 +412,15 @@ pub fn render_topbar(
 
                         // Window Minimize button
                         let (min_rect, min_resp) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
                         if min_resp.hovered() {
                             ui.painter()
-                                .rect_filled(min_rect, CornerRadius::same(5), p.bg_hover);
+                                .rect_filled(min_rect, CornerRadius::same(7), p.bg_hover);
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         draw_icon(
                             ui.painter(),
-                            egui::Rect::from_center_size(min_rect.center(), egui::vec2(15.0, 15.0)),
+                            egui::Rect::from_center_size(min_rect.center(), egui::vec2(14.0, 14.0)),
                             Icon::WindowMinimize,
                             if min_resp.hovered() { p.text } else { p.muted },
                         );
@@ -309,7 +429,177 @@ pub fn render_topbar(
                         }
                     }
 
-                    // Browser-style Download Progress Pill in top-right titlebar
+                    // Floating Status Capsule: [● Local · 0G · ⚙] -> opens Control Hub (right-click for telemetry)
+                    let dot_col = if is_hybrid { p.amber } else { p.green };
+                    let post_lbl = if is_hybrid { "Hybrid" } else { "Local" };
+                    let vram_lbl = if vram_used_gb >= 0.05 {
+                        format!("{vram_used_gb:.1}G")
+                    } else {
+                        "0G".to_string()
+                    };
+                    let post_galley = egui::WidgetText::from(
+                        egui::RichText::new(post_lbl).small().strong().color(p.text),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Small,
+                    );
+                    let vram_galley = egui::WidgetText::from(
+                        egui::RichText::new(format!("· {vram_lbl} ·"))
+                            .small()
+                            .color(p.muted),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Small,
+                    );
+                    let pill_w =
+                        (12.0 + 9.0 + 5.0 + post_galley.size().x + 5.0 + vram_galley.size().x + 5.0 + 13.0 + 12.0)
+                            .ceil();
+                    let (pill_rect, status_resp) =
+                        ui.allocate_exact_size(egui::vec2(pill_w, 28.0), egui::Sense::click());
+                    if ui.is_rect_visible(pill_rect) {
+                        let active = state.show_settings_modal;
+                        let fill = if active {
+                            p.bg_card
+                        } else if status_resp.hovered() {
+                            p.bg_hover
+                        } else {
+                            p.bg_elev
+                        };
+                        let stroke = Stroke::new(
+                            1.0_f32,
+                            if active {
+                                p.accent
+                            } else if status_resp.hovered() {
+                                p.border_strong
+                            } else {
+                                p.border
+                            },
+                        );
+                        ui.painter().rect(
+                            pill_rect,
+                            CornerRadius::same(14),
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let mut x = pill_rect.left() + 15.0;
+                        ui.painter()
+                            .circle_filled(egui::pos2(x, pill_rect.center().y), 3.5, dot_col);
+                        x += 8.0;
+                        ui.painter().galley(
+                            egui::pos2(x, pill_rect.center().y - post_galley.size().y * 0.5),
+                            post_galley.clone(),
+                            p.text,
+                        );
+                        x += post_galley.size().x + 5.0;
+                        ui.painter().galley(
+                            egui::pos2(x, pill_rect.center().y - vram_galley.size().y * 0.5),
+                            vram_galley.clone(),
+                            p.muted,
+                        );
+                        x += vram_galley.size().x + 5.0;
+                        draw_icon(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::pos2(x + 6.5, pill_rect.center().y),
+                                egui::vec2(13.0, 13.0),
+                            ),
+                            Icon::Gear,
+                            if active { p.accent_hot } else { p.muted },
+                        );
+                    }
+                    if status_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let status_tip = format!(
+                        "Control Hub ({MOD_KEY}+,) · Right-click for live GPU & Network telemetry"
+                    );
+                    let status_resp = status_resp.on_hover_text(status_tip);
+                    if status_resp.secondary_clicked() {
+                        let next = !state.show_status_popover;
+                        state.close_transient_popovers();
+                        state.show_status_popover = next;
+                    } else if status_resp.clicked() {
+                        if ui.input(|i| i.modifiers.shift) {
+                            let next = !state.show_status_popover;
+                            state.close_transient_popovers();
+                            state.show_status_popover = next;
+                        } else if state.show_settings_modal {
+                            state.return_to_workspace();
+                        } else {
+                            state.open_settings_hub();
+                        }
+                    }
+
+                    // Unread Automation Inbox Pill
+                    if snap.unread_inbox_count > 0 {
+                        let cnt_galley = egui::WidgetText::from(
+                            egui::RichText::new(format!("{}", snap.unread_inbox_count))
+                                .small()
+                                .strong()
+                                .color(p.accent_hot),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Small,
+                        );
+                        let inb_w = (10.0 + 14.0 + 4.0 + cnt_galley.size().x + 10.0).ceil();
+                        let (inb_rect, inbox_resp) =
+                            ui.allocate_exact_size(egui::vec2(inb_w, 26.0), egui::Sense::click());
+                        if ui.is_rect_visible(inb_rect) {
+                            ui.painter().rect(
+                                inb_rect,
+                                CornerRadius::same(13),
+                                if inbox_resp.hovered() {
+                                    p.bg_hover
+                                } else {
+                                    p.bg_elev
+                                },
+                                Stroke::new(1.0_f32, p.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            draw_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    egui::pos2(inb_rect.left() + 16.0, inb_rect.center().y),
+                                    egui::vec2(13.0, 13.0),
+                                ),
+                                Icon::Clock,
+                                p.accent_hot,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    inb_rect.left() + 26.0,
+                                    inb_rect.center().y - cnt_galley.size().y * 0.5,
+                                ),
+                                cnt_galley,
+                                p.accent_hot,
+                            );
+                        }
+                        if inbox_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if inbox_resp
+                            .on_hover_text(format!(
+                                "{} unread automation inbox report(s)",
+                                snap.unread_inbox_count
+                            ))
+                            .clicked()
+                        {
+                            state.automations_sub_tab = AutomationsSubTab::Inbox;
+                            state.open_settings(SettingsTab::Automations);
+                        }
+                    }
+
+                    // Browser-style Download Progress Pill in top-right bar
                     if !snap.downloads.is_empty() {
                         let in_flight: Vec<&harness_models::DownloadJob> = snap
                             .downloads
@@ -386,7 +676,7 @@ pub fn render_topbar(
                         );
                         let pill_w = (galley.size().x + 30.0).clamp(90.0, 200.0).ceil();
                         let (pill_rect, pill_resp) =
-                            ui.allocate_exact_size(egui::vec2(pill_w, 22.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(pill_w, 24.0), egui::Sense::click());
                         if ui.is_rect_visible(pill_rect) {
                             let active_open = state.show_downloads_popover;
                             let fill = if active_open || pill_resp.hovered() {
@@ -401,7 +691,7 @@ pub fn render_topbar(
                             };
                             ui.painter().rect(
                                 pill_rect,
-                                CornerRadius::same(6),
+                                CornerRadius::same(12),
                                 fill,
                                 stroke,
                                 egui::StrokeKind::Inside,
@@ -409,8 +699,8 @@ pub fn render_topbar(
                             if pct > 0.0 {
                                 let bar_h = 2.0;
                                 let bar_bg = egui::Rect::from_min_max(
-                                    egui::pos2(pill_rect.left() + 4.0, pill_rect.bottom() - bar_h - 1.5),
-                                    egui::pos2(pill_rect.right() - 4.0, pill_rect.bottom() - 1.5),
+                                    egui::pos2(pill_rect.left() + 6.0, pill_rect.bottom() - bar_h - 1.5),
+                                    egui::pos2(pill_rect.right() - 6.0, pill_rect.bottom() - 1.5),
                                 );
                                 let bar_fill = egui::Rect::from_min_max(
                                     bar_bg.min,
@@ -425,15 +715,15 @@ pub fn render_topbar(
                             draw_icon(
                                 ui.painter(),
                                 egui::Rect::from_center_size(
-                                    egui::pos2(pill_rect.left() + 12.0, pill_rect.center().y - 1.0),
-                                    egui::vec2(14.0, 14.0),
+                                    egui::pos2(pill_rect.left() + 13.0, pill_rect.center().y - 1.0),
+                                    egui::vec2(13.5, 13.5),
                                 ),
                                 Icon::Download,
                                 if dl_active_cnt > 0 { p.accent_hot } else { p.muted },
                             );
                             ui.painter().galley(
                                 egui::pos2(
-                                    pill_rect.left() + 22.0,
+                                    pill_rect.left() + 23.0,
                                     pill_rect.center().y - galley.size().y * 0.5 - 1.0,
                                 ),
                                 galley,
@@ -453,24 +743,104 @@ pub fn render_topbar(
                         }
                     }
 
-                    // Remaining middle bar area: instant OS window drag + double-click maximize
+                    // Remaining middle bar area: centered Ctrl+K Omni Pill + OS window drag spacers
                     let drag_w = ui.available_width().max(1.0);
                     let drag_h = ui.available_height().max(26.0);
-                    let (_drag_rect, drag_resp) = ui.allocate_exact_size(
-                        egui::vec2(drag_w, drag_h),
-                        egui::Sense::click_and_drag(),
-                    );
-                    if drag_resp.double_clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                    } else if drag_resp.drag_started_by(egui::PointerButton::Primary)
-                        || (drag_resp.is_pointer_button_down_on()
-                            && ctx.input(|i| {
-                                i.pointer.primary_down()
-                                    && !i.pointer.button_double_clicked(egui::PointerButton::Primary)
-                                    && i.pointer.delta().length_sq() > 0.0
-                            }))
-                    {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    let handle_bar_drag = |resp: &egui::Response| {
+                        if resp.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                        } else if resp.drag_started_by(egui::PointerButton::Primary)
+                            || (resp.is_pointer_button_down_on()
+                                && ctx.input(|i| {
+                                    i.pointer.primary_down()
+                                        && !i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                                        && i.pointer.delta().length_sq() > 0.0
+                                }))
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                    };
+
+                    if drag_w >= 210.0 {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let pill_w = (drag_w - 28.0).clamp(200.0, 276.0);
+                        let avail_r = ui.available_rect_before_wrap().right();
+                        let avail_l = avail_r - drag_w;
+                        let screen_cx = ctx.screen_rect().center().x;
+                        let desired_sw_right = (screen_cx + pill_w * 0.5)
+                            .clamp(avail_l + pill_w + 8.0, (avail_r - 8.0).max(avail_l + pill_w + 8.0));
+                        let side_drag = (avail_r - desired_sw_right).max(8.0);
+
+                        let (_, right_drag) = ui.allocate_exact_size(
+                            egui::vec2(side_drag, drag_h),
+                            egui::Sense::click_and_drag(),
+                        );
+                        handle_bar_drag(&right_drag);
+
+                        let (sw_rect, sw_resp) =
+                            ui.allocate_exact_size(egui::vec2(pill_w, 28.0), egui::Sense::click());
+                        if ui.is_rect_visible(sw_rect) {
+                            let fill = if sw_resp.hovered() || state.show_cmd_palette {
+                                p.bg_hover
+                            } else {
+                                p.bg_elev
+                            };
+                            ui.painter().rect(
+                                sw_rect,
+                                CornerRadius::same(14),
+                                fill,
+                                Stroke::new(1.0_f32, p.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            draw_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    egui::pos2(sw_rect.left() + 15.0, sw_rect.center().y),
+                                    egui::vec2(12.5, 12.5),
+                                ),
+                                Icon::Search,
+                                p.muted,
+                            );
+                            ui.painter().text(
+                                egui::pos2(sw_rect.left() + 30.0, sw_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "Jump or Run...",
+                                egui::FontId::proportional(11.5),
+                                p.muted,
+                            );
+                            ui.painter().text(
+                                egui::pos2(sw_rect.right() - 14.0, sw_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{MOD_KEY}+K"),
+                                egui::FontId::monospace(10.5),
+                                p.muted,
+                            );
+                        }
+                        if sw_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if sw_resp
+                            .on_hover_text(format!("Quick Switcher & Command Palette ({MOD_KEY}+K)"))
+                            .clicked()
+                        {
+                            state.show_cmd_palette = !state.show_cmd_palette;
+                            if state.show_cmd_palette {
+                                state.close_transient_popovers();
+                            }
+                        }
+
+                        let left_drag_w = ui.available_width().max(1.0);
+                        let (_, left_drag) = ui.allocate_exact_size(
+                            egui::vec2(left_drag_w, drag_h),
+                            egui::Sense::click_and_drag(),
+                        );
+                        handle_bar_drag(&left_drag);
+                    } else {
+                        let (_, drag_resp) = ui.allocate_exact_size(
+                            egui::vec2(drag_w, drag_h),
+                            egui::Sense::click_and_drag(),
+                        );
+                        handle_bar_drag(&drag_resp);
                     }
                 },
             );
@@ -481,7 +851,7 @@ pub fn render_topbar(
     if state.show_downloads_popover && !state.show_settings_modal {
         egui::Area::new(egui::Id::new("cinder_downloads_popover_area"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::RIGHT_TOP, [-10.0, 34.0])
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 48.0])
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.bg_card)
@@ -500,13 +870,10 @@ pub fn render_topbar(
                                 if icon_button(ui, p, Icon::Close, false, "Close").clicked() {
                                     state.show_downloads_popover = false;
                                 }
-                                if ghost_button(ui, p, egui::RichText::new("Open Forge").small())
+                                if ghost_button(ui, p, egui::RichText::new("Manage in Settings").small())
                                     .clicked()
                                 {
-                                    state.switch_main_view(
-                                        MainView::Forge(ForgeTab::Hub),
-                                        true,
-                                    );
+                                    state.open_models_settings(ModelsSubTab::Hub);
                                     state.show_downloads_popover = false;
                                 }
                             });
@@ -660,11 +1027,11 @@ pub fn render_topbar(
             });
     }
 
-    // Unified Telemetry / Forge / Downloads / Quota Popover anchored above bottom-left footer
+    // Unified Telemetry / Forge / Downloads / Quota Popover anchored under top-right Status Capsule
     if state.show_status_popover && !state.show_settings_modal {
         egui::Area::new(egui::Id::new("cinder_status_popover_area"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -44.0])
+            .anchor(egui::Align2::RIGHT_TOP, [-12.0, 48.0])
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(p.bg_elev)
@@ -796,10 +1163,10 @@ pub fn render_topbar(
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(eng_lbl).small().color(p.muted));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ghost_button(ui, p, egui::RichText::new("Forge Hub ->").small())
+                                if ghost_button(ui, p, egui::RichText::new("Local Forge ->").small())
                                     .clicked()
                                 {
-                                    state.switch_main_view(MainView::Forge(ForgeTab::Vault), true);
+                                    state.open_models_settings(ModelsSubTab::Vault);
                                     state.show_status_popover = false;
                                 }
                                 if !snap.engine_status.llama_server_installed
@@ -847,13 +1214,12 @@ pub fn render_topbar(
                                 if ghost_button(ui, p, egui::RichText::new("Audit Log").small())
                                     .clicked()
                                 {
-                                    state.open_settings(SettingsTab::Privacy);
+                                    state.open_settings(SettingsTab::PrivacySecurity);
                                 }
                                 if ghost_button(ui, p, egui::RichText::new("Quotas").small())
                                     .clicked()
                                 {
-                                    state
-                                        .switch_main_view(MainView::Forge(ForgeTab::Quotas), true);
+                                    state.open_models_settings(ModelsSubTab::Quotas);
                                     state.show_status_popover = false;
                                 }
                             });
@@ -890,55 +1256,28 @@ pub fn render_left_sidebar(
         )
     });
 
-    // Borderless top navigation bar: Collapse | Back | Forward | Search
-    Frame::new()
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-
-                if icon_button_enabled(
-                    ui,
-                    p,
-                    Icon::Sidebar,
-                    false,
-                    true,
-                    "Collapse Sidebar (Ctrl+B)",
-                )
-                .clicked()
-                {
-                    state.show_sidebar = false;
-                }
-                let can_back = state.nav_idx > 0;
-                if icon_button_enabled(ui, p, Icon::ArrowLeft, false, can_back, "Back").clicked() {
-                    state.navigate_history(-1, backend);
-                }
-                let can_fwd = (state.nav_idx + 1) < state.nav_history.len() as isize;
-                if icon_button_enabled(ui, p, Icon::ArrowRight, false, can_fwd, "Forward")
-                    .clicked()
-                {
-                    state.navigate_history(1, backend);
-                }
-                if icon_button_enabled(
-                    ui,
-                    p,
-                    Icon::Search,
-                    false,
-                    true,
-                    "Command Palette (Ctrl+K)",
-                )
-                .clicked()
-                {
-                    state.show_cmd_palette = true;
-                }
-            });
-        });
-
     let footer_h = 36.0;
 
     Frame::new()
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            if let Some(next_sb) = segmented_control(
+                ui,
+                p,
+                "sidebar_primary_tab",
+                state.sidebar_tab,
+                &[(SidebarTab::Chats, "Chats"), (SidebarTab::Files, "Files")],
+            ) {
+                state.sidebar_tab = next_sb;
+            }
+            ui.add_space(8.0);
+
+            if state.sidebar_tab == SidebarTab::Files {
+                let scroll_h = (ui.available_height() - footer_h - 4.0).max(80.0);
+                crate::explorer::render_embedded_explorer(ui, state, backend, p, scroll_h);
+                return;
+            }
+
             // Full-width elevated "+ New Conversation" pill button
             let (pill_rect, pill_resp) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
@@ -981,59 +1320,22 @@ pub fn render_left_sidebar(
                 } else {
                     backend.create_session(None, None);
                 }
-                state.switch_main_view(MainView::Chat, true);
+                state.return_to_workspace();
             }
             pill_resp.context_menu(|ui| {
                 if ui.button("New One-Off Chat (No Project)").clicked() {
                     backend.create_standalone_session(None);
-                    state.switch_main_view(MainView::Chat, true);
+                    state.return_to_workspace();
                     ui.close_menu();
                 }
                 if ui.button("New Chat in Active Project").clicked() {
                     backend.create_session(None, None);
-                    state.switch_main_view(MainView::Chat, true);
+                    state.return_to_workspace();
                     ui.close_menu();
                 }
             });
 
-            ui.add_space(6.0);
-
-            // Clean top navigation links matching minimal hierarchy
-            if nav_row_with_icon(
-                ui,
-                p,
-                Icon::Clock,
-                state.main_view == MainView::Automations,
-                "Automations",
-            )
-            .clicked()
-            {
-                state.switch_main_view(MainView::Automations, true);
-            }
-            if nav_row_with_icon(
-                ui,
-                p,
-                Icon::Briefcase,
-                matches!(state.main_view, MainView::Customizations(_)),
-                "Customizations",
-            )
-            .clicked()
-            {
-                state.switch_main_view(MainView::Customizations(CustomTab::Plugins), true);
-            }
-            if nav_row_with_icon(
-                ui,
-                p,
-                Icon::Flame,
-                matches!(state.main_view, MainView::Forge(_)),
-                "Forge & Models",
-            )
-            .clicked()
-            {
-                state.switch_main_view(MainView::Forge(ForgeTab::Vault), true);
-            }
-
-            ui.add_space(14.0);
+            ui.add_space(10.0);
 
             // Projects header with quiet Filter + New Folder icons
             ui.horizontal(|ui| {
@@ -1117,10 +1419,12 @@ pub fn render_left_sidebar(
                     let mut assigned = HashSet::new();
                     let mut any_search_hit = false;
 
+                    let bm25_scores = rank_session_scores(&snap.sessions, &filter_q);
+
                     for ws in &snap.workspaces {
                         let ws_n = norm_path(&ws.path);
                         let is_active_ws = ws_n == active_ws_norm && !is_active_standalone;
-                        let ws_sessions: Vec<(&crate::backend::SessionSummary, Option<String>)> = snap
+                        let mut ws_sessions: Vec<(&crate::backend::SessionSummary, Option<String>)> = snap
                             .sessions
                             .iter()
                             .filter(|s| {
@@ -1133,6 +1437,15 @@ pub fn render_left_sidebar(
                                     .map(|snip| (s, snip))
                             })
                             .collect();
+                        if !filter_q.is_empty() {
+                            ws_sessions.sort_by(|a, b| {
+                                let sa = bm25_scores.get(&a.0.id).copied().unwrap_or(0.0);
+                                let sb = bm25_scores.get(&b.0.id).copied().unwrap_or(0.0);
+                                sb.partial_cmp(&sa)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                    .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                            });
+                        }
 
                         let ws_name_matches = !filter_q.is_empty()
                             && ws.name.to_ascii_lowercase().contains(&filter_q);
@@ -1150,7 +1463,7 @@ pub fn render_left_sidebar(
                         if add_clicked {
                             state.expanded_projects.insert(ws_n.clone());
                             backend.create_session(None, Some(ws.path.clone()));
-                            state.switch_main_view(MainView::Chat, true);
+                            state.return_to_workspace();
                         } else if proj_resp.clicked() {
                             if is_open {
                                 state.expanded_projects.remove(&ws_n);
@@ -1167,7 +1480,7 @@ pub fn render_left_sidebar(
                             if ui.button("New Chat in Project").clicked() {
                                 state.expanded_projects.insert(ws_n.clone());
                                 backend.create_session(None, Some(ws_path_clone.clone()));
-                                state.switch_main_view(MainView::Chat, true);
+                                state.return_to_workspace();
                                 ui.close_menu();
                             }
                             if ui.button("Set Active Project").clicked() {
@@ -1269,7 +1582,7 @@ pub fn render_left_sidebar(
                     }
 
                     // Always-visible dedicated segment for standalone / one-off conversations
-                    let standalone_sessions: Vec<(&crate::backend::SessionSummary, Option<String>)> = snap
+                    let mut standalone_sessions: Vec<(&crate::backend::SessionSummary, Option<String>)> = snap
                         .sessions
                         .iter()
                         .filter(|s| {
@@ -1281,6 +1594,15 @@ pub fn render_left_sidebar(
                             match_session_search(s, "", &filter_q).map(|snip| (s, snip))
                         })
                         .collect();
+                    if !filter_q.is_empty() {
+                        standalone_sessions.sort_by(|a, b| {
+                            let sa = bm25_scores.get(&a.0.id).copied().unwrap_or(0.0);
+                            let sb = bm25_scores.get(&b.0.id).copied().unwrap_or(0.0);
+                            sb.partial_cmp(&sa)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                        });
+                    }
 
                     if !standalone_sessions.is_empty() && !filter_q.is_empty() {
                         any_search_hit = true;
@@ -1300,7 +1622,7 @@ pub fn render_left_sidebar(
                                 .clicked()
                                 {
                                     backend.create_standalone_session(None);
-                                    state.switch_main_view(MainView::Chat, true);
+                                    state.return_to_workspace();
                                 }
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
@@ -1330,7 +1652,7 @@ pub fn render_left_sidebar(
                             .clicked()
                             {
                                 backend.create_standalone_session(None);
-                                state.switch_main_view(MainView::Chat, true);
+                                state.return_to_workspace();
                             }
                         } else {
                             for (s, snip) in standalone_sessions {
@@ -1398,8 +1720,33 @@ pub fn render_left_sidebar(
             if s_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if s_resp.on_hover_text("Settings (Ctrl+,)").clicked() {
-                state.open_settings(state.settings_tab);
+            if s_resp.on_hover_text("Control Hub & Settings (Ctrl+,)").clicked() {
+                state.open_settings_hub();
+            }
+
+            let unread_inbox = state
+                .snap
+                .as_ref()
+                .map(|s| s.unread_inbox_count)
+                .unwrap_or(0);
+            let auto_tip = if unread_inbox > 0 {
+                format!("Automations & Inbox ({unread_inbox} unread)")
+            } else {
+                "Automations, Schedules & Inbox".into()
+            };
+            if icon_button(ui, p, Icon::Clock, unread_inbox > 0, &auto_tip).clicked() {
+                if unread_inbox > 0 {
+                    state.automations_sub_tab = crate::app_state::AutomationsSubTab::Inbox;
+                }
+                state.open_settings(SettingsTab::Automations);
+            }
+            if unread_inbox > 0 {
+                crate::theme::badge(
+                    ui,
+                    &unread_inbox.to_string(),
+                    p.accent_hot,
+                    p.bg_card,
+                );
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1565,6 +1912,68 @@ fn extract_search_snippet(text: &str, match_start_byte: usize, match_len: usize)
     out
 }
 
+pub(crate) fn rank_session_scores(
+    sessions: &[crate::backend::SessionSummary],
+    filter_q: &str,
+) -> std::collections::HashMap<String, f64> {
+    let mut out = std::collections::HashMap::new();
+    let q = filter_q.trim().to_ascii_lowercase();
+    if q.is_empty() || sessions.is_empty() {
+        return out;
+    }
+    let q_terms = harness_tools::rag::tokenize(&q);
+    if q_terms.is_empty() {
+        return out;
+    }
+
+    let mut docs: Vec<(&str, std::collections::HashMap<String, usize>, usize, bool)> = Vec::new();
+    let mut total_len = 0usize;
+    let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for s in sessions {
+        let mut tf: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut dlen = 0usize;
+        for t in harness_tools::rag::tokenize(&s.title) {
+            *tf.entry(t).or_insert(0) += 3;
+            dlen += 3;
+        }
+        for m in &s.message_texts {
+            for t in harness_tools::rag::tokenize(m) {
+                *tf.entry(t).or_insert(0) += 1;
+                dlen += 1;
+            }
+        }
+        for qt in &q_terms {
+            if tf.contains_key(qt) {
+                *df.entry(qt.clone()).or_insert(0) += 1;
+            }
+        }
+        total_len += dlen.max(1);
+        let title_hit = s.title.to_ascii_lowercase().contains(&q);
+        docs.push((s.id.as_str(), tf, dlen.max(1), title_hit));
+    }
+
+    let n_docs = docs.len() as f64;
+    let avg_len = (total_len as f64 / n_docs).max(1.0);
+    let k1 = 1.5_f64;
+    let b = 0.75_f64;
+
+    for (sid, tf, dlen, title_hit) in docs {
+        let mut score = if title_hit { 2.0 } else { 0.0 };
+        for qt in &q_terms {
+            let f = *tf.get(qt).unwrap_or(&0) as f64;
+            if f > 0.0 {
+                let d_freq = *df.get(qt).unwrap_or(&1) as f64;
+                let idf = ((n_docs - d_freq + 0.5) / (d_freq + 0.5) + 1.0).ln().max(0.1);
+                let denom = f + k1 * (1.0 - b + b * (dlen as f64 / avg_len));
+                score += idf * (f * (k1 + 1.0) / denom);
+            }
+        }
+        out.insert(sid.to_string(), score);
+    }
+    out
+}
+
 pub(crate) fn match_session_search(
     s: &crate::backend::SessionSummary,
     ws_name: &str,
@@ -1599,7 +2008,7 @@ fn render_session_row(
     workspaces: &[WorkspaceEntry],
 ) {
     let is_current = s.id == active_sid;
-    let is_active_chat = is_current && state.main_view == MainView::Chat;
+    let is_active_chat = is_current && !state.show_settings_modal;
     let age = fmt_rel_age(s.updated_at);
     let (live_active, live_sid) = state
         .snap
@@ -1708,7 +2117,8 @@ fn render_session_row(
     }
     if resp.clicked() {
         backend.select_session(s.id.clone());
-        state.switch_main_view(MainView::Chat, true);
+        state.record_session_nav(s.id.clone());
+        state.return_to_workspace();
     }
 
     let sid = s.id.clone();
@@ -1718,7 +2128,8 @@ fn render_session_row(
     resp.context_menu(|ui| {
         if ui.button("Open Conversation").clicked() {
             backend.select_session(sid.clone());
-            state.switch_main_view(MainView::Chat, true);
+            state.record_session_nav(sid.clone());
+            state.return_to_workspace();
             ui.close_menu();
         }
         if ui.button("Rename Conversation...").clicked() {
@@ -1767,7 +2178,7 @@ mod tests {
         let mk_summary = |title: &str, msgs: Vec<&str>| crate::backend::SessionSummary {
             id: "s1".into(),
             title: title.into(),
-            workspace_path: "C:/ws/Bumbo".into(),
+            workspace_path: "C:/ws/Cinder".into(),
             mode: harness_store::AgentMode::Auto,
             message_count: msgs.len(),
             updated_at: chrono::Utc::now(),
@@ -1775,8 +2186,8 @@ mod tests {
         };
 
         let s_title = mk_summary("Fix Cargo Build", vec!["hello"]);
-        assert_eq!(match_session_search(&s_title, "Bumbo", "cargo"), Some(None));
-        assert_eq!(match_session_search(&s_title, "Bumbo", "bumbo"), Some(None));
+        assert_eq!(match_session_search(&s_title, "Cinder", "cargo"), Some(None));
+        assert_eq!(match_session_search(&s_title, "Cinder", "cinder"), Some(None));
 
         let s_msg = mk_summary(
             "Evening check-in",
@@ -1787,5 +2198,30 @@ mod tests {
         assert!(snip.contains("OpenRouter"));
 
         assert_eq!(match_session_search(&s_msg, "Proj", "nonexistent_xyz"), None);
+    }
+
+    #[test]
+    fn bm25_session_ranking_orders_higher_relevance_first() {
+        let now = chrono::Utc::now();
+        let weak = crate::backend::SessionSummary {
+            id: "weak".into(),
+            title: "Misc cleanup".into(),
+            workspace_path: String::new(),
+            mode: harness_store::AgentMode::Auto,
+            message_count: 1,
+            updated_at: now,
+            message_texts: vec!["One passing mention of tokio." .into()],
+        };
+        let strong = crate::backend::SessionSummary {
+            id: "strong".into(),
+            title: "Tokio Scheduler Fix".into(),
+            workspace_path: String::new(),
+            mode: harness_store::AgentMode::Auto,
+            message_count: 2,
+            updated_at: now,
+            message_texts: vec!["Deep tokio runtime scheduler fix verified with tokio tests.".into()],
+        };
+        let scores = rank_session_scores(&[weak, strong], "tokio scheduler");
+        assert!(scores["strong"] > scores["weak"]);
     }
 }

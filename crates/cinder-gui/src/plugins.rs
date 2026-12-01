@@ -28,7 +28,7 @@ pub fn render_plugins_body(
                 badge(ui, "Strict Local", p.green, p.bg_card);
                 ui.label(
                     egui::RichText::new(
-                        "Outbound PyPI, npm, crates.io & runtime downloads are blocked in Strict Local Mode. Enable Hybrid Mode via the bottom-left System & Forge Telemetry popover → Allow Hybrid (offline SKILL.md packs still install locally).",
+                        "Outbound PyPI, npm, crates.io & runtime downloads are blocked in Strict Local Mode. Enable Hybrid Mode via Privacy & Security settings or the Telemetry pill (offline SKILL.md packs still install locally).",
                     )
                     .small()
                     .color(p.text),

@@ -2,7 +2,7 @@ use crate::mcp::{probe_mcp_server, McpProbeResult};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use harness_net::{NetworkGate, PrivacyMode};
-use harness_store::{BumboPaths, McpServerEntry};
+use harness_store::{CinderPaths, McpServerEntry};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -137,7 +137,7 @@ pub struct ToolchainStatus {
     pub installable_plugin_id: Option<String>,
 }
 
-pub fn portable_node_dir(paths: &BumboPaths) -> PathBuf {
+pub fn portable_node_dir(paths: &CinderPaths) -> PathBuf {
     paths.toolchains_dir().join("node")
 }
 
@@ -168,7 +168,7 @@ fn prepend_tool_dir_to_path(tool_path: &Path) -> String {
     path_env
 }
 
-pub fn resolve_node_and_npm(paths: &BumboPaths) -> Option<(PathBuf, PathBuf, &'static str)> {
+pub fn resolve_node_and_npm(paths: &CinderPaths) -> Option<(PathBuf, PathBuf, &'static str)> {
     let pdir = portable_node_dir(paths);
     #[cfg(windows)]
     let (p_node, p_npm) = (pdir.join("node.exe"), pdir.join("npm.cmd"));
@@ -295,7 +295,7 @@ fn parse_shasums256_for_file(text: &str, filename: &str) -> Option<String> {
 
 async fn ensure_node_and_npm<F>(
     gate: &NetworkGate,
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     stage_root: &Path,
     require_portable: bool,
     on_log: &mut F,
@@ -501,7 +501,7 @@ fn probe_cmd_version(program: &str, args: &[&str]) -> Option<(String, String)> {
     Some((program.to_string(), ver))
 }
 
-pub fn probe_toolchains(paths: &BumboPaths) -> Vec<ToolchainStatus> {
+pub fn probe_toolchains(paths: &CinderPaths) -> Vec<ToolchainStatus> {
     let mut list = Vec::new();
 
     // Cargo
@@ -622,7 +622,7 @@ pub struct CuratedDependency {
     pub features_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectDependenciesOverview {
     pub workspace_path: String,
     pub detected_ecosystems: Vec<String>,
@@ -1025,7 +1025,7 @@ pub fn inspect_project_dependencies(workspace_root: &Path) -> ProjectDependencie
                     continue;
                 }
                 let name = l
-                    .split(|c: char| matches!(c, '=' | '>' | '<' | '~' | '!' | '[' | ' '))
+                    .split(['=', '>', '<', '~', '!', '[', ' '])
                     .next()
                     .unwrap_or("")
                     .trim();
@@ -1211,7 +1211,7 @@ pub fn uninstall_project_dependency(
                 for line in raw.lines() {
                     let name = line
                         .trim()
-                        .split(|c: char| matches!(c, '=' | '>' | '<' | '~' | '!' | '[' | ' '))
+                        .split(['=', '>', '<', '~', '!', '[', ' '])
                         .next()
                         .unwrap_or("")
                         .trim();
@@ -1296,10 +1296,10 @@ pub fn validate_custom_package_name(manager: &str, package: &str) -> anyhow::Res
     {
         anyhow::bail!("Package name '{trimmed}' contains invalid characters.");
     }
-    if trimmed.contains('@') {
-        if mgr != "npm" || !trimmed.starts_with('@') || trimmed[1..].contains('@') {
-            anyhow::bail!("'@' is only permitted at the start of scoped npm packages.");
-        }
+    if trimmed.contains('@')
+        && (mgr != "npm" || !trimmed.starts_with('@') || trimmed[1..].contains('@'))
+    {
+        anyhow::bail!("'@' is only permitted at the start of scoped npm packages.");
     }
     if trimmed.contains('/') {
         let slash_count = trimmed.matches('/').count();
@@ -1326,7 +1326,7 @@ pub fn validate_custom_package_name(manager: &str, package: &str) -> anyhow::Res
 /// in an isolated temporary folder first so failures never corrupt the project.
 pub async fn install_project_dependency<F>(
     gate: &NetworkGate,
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     workspace_root: &Path,
     manager: &str,
     package: &str,
@@ -1346,7 +1346,7 @@ where
 /// Install any validated custom dependency into `workspace_root` via isolated temp-folder staging.
 pub async fn install_custom_project_dependency<F>(
     gate: &NetworkGate,
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     workspace_root: &Path,
     manager: &str,
     package: &str,
@@ -1361,7 +1361,7 @@ where
 
 async fn install_resolved_dependency<F>(
     gate: &NetworkGate,
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     workspace_root: &Path,
     entry: CuratedDependency,
     mut on_log: F,
@@ -1642,7 +1642,7 @@ where
             let existing = std::fs::read_to_string(&req_path).unwrap_or_default();
             let already = existing.lines().any(|l| {
                 l.trim()
-                    .split(|c: char| matches!(c, '=' | '>' | '<' | '~' | '!' | '[' | ' '))
+                    .split(['=', '>', '<', '~', '!', '[', ' '])
                     .next()
                     .map(|n| n.eq_ignore_ascii_case(&entry.name))
                     .unwrap_or(false)
@@ -1955,7 +1955,7 @@ fn curated_skill_markdown(id: &str) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn list_plugin_catalog_with_status(
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     mcp_servers: &[McpServerEntry],
 ) -> Vec<PluginCatalogView> {
     let plugins_dir = paths.plugins_dir();
@@ -2076,7 +2076,7 @@ fn resolve_node_package_entrypoint(final_dir: &Path, entry: &CuratedPluginEntry)
 /// Install a curated allow-listed plugin/toolchain/skill via temp-folder staging.
 pub async fn install_curated_plugin<F>(
     gate: &NetworkGate,
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     plugin_id: &str,
     mut on_log: F,
 ) -> anyhow::Result<PluginInstallOutcome>
@@ -2489,7 +2489,7 @@ fn extract_targz_preserving_tree(archive_path: &Path, dest_dir: &Path) -> anyhow
     Ok(())
 }
 
-pub fn uninstall_curated_plugin(paths: &BumboPaths, plugin_id: &str) -> anyhow::Result<Option<String>> {
+pub fn uninstall_curated_plugin(paths: &CinderPaths, plugin_id: &str) -> anyhow::Result<Option<String>> {
     let entry = curated_plugin_catalog()
         .into_iter()
         .find(|p| p.id == plugin_id)
@@ -2534,7 +2534,7 @@ pub struct AntigravitySyncReport {
 }
 
 pub fn sync_from_antigravity(
-    paths: &BumboPaths,
+    paths: &CinderPaths,
     workspace_root: &Path,
     include_builtin_skills: bool,
 ) -> anyhow::Result<AntigravitySyncReport> {
@@ -2877,7 +2877,7 @@ mod tests {
         let gate = NetworkGate::new(PrivacyMode::StrictLocal).unwrap();
         let dir = std::env::temp_dir().join(format!("cinder_strict_dep_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let paths = BumboPaths {
+        let paths = CinderPaths {
             app_data_dir: dir.clone(),
             engines_dir: dir.join("engines"),
             state_file: dir.join("state.json"),
@@ -2902,7 +2902,7 @@ mod tests {
         let gate = NetworkGate::new(PrivacyMode::StrictLocal).unwrap();
         let dir = std::env::temp_dir().join(format!("cinder_skill_inst_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let paths = BumboPaths {
+        let paths = CinderPaths {
             app_data_dir: dir.clone(),
             engines_dir: dir.join("engines"),
             state_file: dir.join("state.json"),

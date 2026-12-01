@@ -2,9 +2,11 @@ pub mod app_state;
 pub mod backend;
 pub mod chat;
 pub mod customizations;
+pub mod demo;
 pub mod editor;
 pub mod explorer;
 pub mod forge;
+pub mod graph;
 pub mod icons;
 pub mod inspector;
 pub mod markdown;
@@ -14,28 +16,37 @@ pub mod settings;
 pub mod sidebar;
 pub mod theme;
 
-use app_state::{CustomTab, EditorTab, ForgeTab, GuiState, MainView, SettingsTab, StageTab};
+use app_state::{
+    AgentSubTab, EditorTab, ExtensionsSubTab, GuiState, ModelsSubTab, SettingsTab, SidebarTab,
+    StageTab, WorkspaceFocus,
+};
 use backend::{BackendEvent, BackendHandle, FolderPickTarget};
-use egui::{CornerRadius, Frame, Margin, Stroke};
+use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use icons::{icon_button, Icon};
 use image::ImageFormat;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use theme::{
-    apply_palette, badge, draw_cinder_flame, install_system_fonts, pane_header, underline_tab,
-    CinderPalette,
+    apply_palette, badge, draw_cinder_flame, floating_drawer_frame, install_system_fonts,
+    paint_spatial_ambient_glow, underline_tab, CinderPalette,
 };
 
-const CINDER_ICO_BYTES: &[u8] = include_bytes!("../../../bins/bumbo-app/ui/cinder.ico");
+const CINDER_ICO_BYTES: &[u8] = include_bytes!("../../../bins/cinder-app/ui/cinder.ico");
 
 #[derive(Debug, Clone, Default)]
 pub struct CinderLaunchOptions {
     pub screenshot_out: Option<PathBuf>,
     pub open_stage: bool,
+    pub open_graph: bool,
+    pub open_file: Option<String>,
     pub open_settings: bool,
+    pub open_memory: bool,
+    pub open_automations: bool,
     pub open_forge: bool,
     pub open_customizations: bool,
+    pub demo_state: Option<String>,
+    pub theme_override: Option<String>,
 }
 
 pub fn load_cinder_icon_data() -> Option<egui::IconData> {
@@ -77,26 +88,52 @@ pub fn run_native_cinder_with_launch(opts: CinderLaunchOptions) -> anyhow::Resul
         ..Default::default()
     };
 
+    let theme_override = opts
+        .theme_override
+        .as_deref()
+        .and_then(demo::normalize_theme_arg)
+        .map(str::to_string);
+    let demo_preset = opts.demo_state.as_deref().and_then(demo::DemoPreset::parse);
+    let demo_guard = match demo_preset {
+        Some(preset) => Some(demo::stage_demo_environment(preset, theme_override.as_deref())?),
+        None => None,
+    };
+    let custom_data_dir = demo_guard.as_ref().map(|g| g.data_dir());
+
     eframe::run_native(
         "Cinder",
         options,
         Box::new(move |cc| {
             install_system_fonts(&cc.egui_ctx);
-            let mut app = CinderApp::new(&cc.egui_ctx)?;
+            let mut app = CinderApp::new(&cc.egui_ctx, custom_data_dir, demo_guard, theme_override)?;
+            if let Some(preset) = demo_preset {
+                demo::apply_demo_preset_to_state(preset, &mut app.state, &app.backend);
+            }
             if opts.open_stage {
                 app.state.show_workbench = true;
-                app.state.show_explorer = true;
+                app.state.sidebar_tab = SidebarTab::Files;
+            }
+            if opts.open_graph {
+                app.state.open_stage_tab(StageTab::Graph);
+            }
+            if let Some(rel) = opts.open_file.clone() {
+                app.state.open_stage_tab(StageTab::Editor);
+                app.backend.load_workspace_file(rel);
             }
             if opts.open_settings {
-                app.state.open_settings(SettingsTab::Appearance);
+                app.state.open_settings_hub();
+            }
+            if opts.open_memory {
+                app.state.open_agent_settings(AgentSubTab::Memory);
+            }
+            if opts.open_automations {
+                app.state.open_settings(SettingsTab::Automations);
             }
             if opts.open_forge {
-                app.state
-                    .switch_main_view(MainView::Forge(ForgeTab::Vault), false);
+                app.state.open_models_settings(ModelsSubTab::Vault);
             }
             if opts.open_customizations {
-                app.state
-                    .switch_main_view(MainView::Customizations(CustomTab::Plugins), false);
+                app.state.open_extensions_settings(ExtensionsSubTab::Plugins);
             }
             if let Some(path) = opts.screenshot_out.clone() {
                 app.screenshot = Some(ScreenshotCapture::new(path));
@@ -132,7 +169,100 @@ struct CinderApp {
     rx: Receiver<BackendEvent>,
     state: GuiState,
     last_applied_theme_key: String,
+    #[cfg(windows)]
+    last_dwm_border_key: Option<[u8; 3]>,
     screenshot: Option<ScreenshotCapture>,
+    _demo_guard: Option<demo::DemoDirGuard>,
+    theme_override: Option<String>,
+}
+
+#[cfg(windows)]
+fn apply_win32_window_rounding(border_color: Color32) -> bool {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const c_char) -> *const c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(h_wnd: isize) -> i32;
+    }
+
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(isize, u32, *const c_void, u32) -> i32;
+
+    struct SearchCtx {
+        pid: u32,
+        hwnds: Vec<isize>,
+    }
+
+    extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut SearchCtx);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                ctx.hwnds.push(hwnd);
+            }
+        }
+        1
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+
+    let dwmapi_mod = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
+    if dwmapi_mod == 0 {
+        return false;
+    }
+    let proc = unsafe { GetProcAddress(dwmapi_mod, c"DwmSetWindowAttribute".as_ptr()) };
+    if proc.is_null() {
+        return false;
+    }
+    let dwm_set = unsafe { std::mem::transmute::<*const c_void, DwmSetWindowAttributeFn>(proc) };
+
+    let mut ctx = SearchCtx {
+        pid: unsafe { GetCurrentProcessId() },
+        hwnds: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(enum_cb, (&mut ctx as *mut SearchCtx) as isize);
+    }
+    if ctx.hwnds.is_empty() {
+        return false;
+    }
+
+    let corner_pref: u32 = DWMWCP_ROUND;
+    let colorref: u32 = (border_color.r() as u32)
+        | ((border_color.g() as u32) << 8)
+        | ((border_color.b() as u32) << 16);
+
+    for hwnd in ctx.hwnds {
+        unsafe {
+            let _ = dwm_set(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner_pref as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = dwm_set(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&colorref as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -168,12 +298,26 @@ fn poll_win32_ctrl_v_down() -> bool {
 }
 
 impl CinderApp {
-    fn new(ctx: &egui::Context) -> anyhow::Result<Self> {
+    fn new(
+        ctx: &egui::Context,
+        custom_data_dir: Option<PathBuf>,
+        demo_guard: Option<demo::DemoDirGuard>,
+        theme_override: Option<String>,
+    ) -> anyhow::Result<Self> {
         #[cfg(windows)]
         enable_win32_drag_drop_filters();
-        let (backend, rx) = BackendHandle::start(ctx.clone())?;
+        let (backend, rx) = match custom_data_dir {
+            Some(dir) => BackendHandle::start_with_paths(
+                ctx.clone(),
+                harness_store::CinderPaths::from_base_dir(dir),
+            )?,
+            None => BackendHandle::start(ctx.clone())?,
+        };
         let state = GuiState::new();
-        let default_ui = harness_store::UiCustomization::default();
+        let mut default_ui = harness_store::UiCustomization::default();
+        if let Some(ref t) = theme_override {
+            default_ui.theme = t.clone();
+        }
         let p = CinderPalette::from_ui(&default_ui);
         apply_palette(ctx, &p);
 
@@ -182,7 +326,11 @@ impl CinderApp {
             rx,
             state,
             last_applied_theme_key: String::new(),
+            #[cfg(windows)]
+            last_dwm_border_key: None,
             screenshot: None,
+            _demo_guard: demo_guard,
+            theme_override,
         })
     }
 
@@ -261,13 +409,16 @@ impl CinderApp {
                     self.state.is_generating = false;
                     match res {
                         Ok(sess) => {
+                            self.state.last_turn_error = None;
                             if let Some(ref mut snap_arc) = self.state.snap {
                                 let snap = Arc::make_mut(snap_arc);
                                 snap.active_session = Some(sess);
                             }
                         }
                         Err(err_msg) => {
-                            self.state.set_toast(err_msg, true);
+                            let structured = crate::app_state::classify_turn_error(&err_msg);
+                            self.state.set_toast(structured.title.clone(), true);
+                            self.state.last_turn_error = Some(structured);
                         }
                     }
                 }
@@ -304,7 +455,7 @@ impl CinderApp {
                     if let Some(open_dir) = self.state.attach_external_paths(&pbs) {
                         self.backend.select_workspace(open_dir);
                     }
-                    self.state.main_view = MainView::Chat;
+                    self.state.return_to_workspace();
                 }
                 BackendEvent::FileLoaded(payload) => {
                     let rel = payload.rel_path.clone();
@@ -387,11 +538,20 @@ impl CinderApp {
             if cmd && i.key_pressed(egui::Key::B) {
                 self.state.show_sidebar = !self.state.show_sidebar;
             }
-            if self.state.main_view == MainView::Chat {
+            if !self.state.show_settings_modal {
                 if cmd && i.modifiers.shift && i.key_pressed(egui::Key::E) {
-                    self.state.show_explorer = !self.state.show_explorer;
+                    self.state.toggle_files_sidebar();
                 } else if cmd && i.key_pressed(egui::Key::E) {
-                    self.state.show_workbench = !self.state.show_workbench;
+                    self.state.toggle_workbench();
+                }
+                if cmd && i.modifiers.shift && i.key_pressed(egui::Key::W) {
+                    self.state.toggle_workspace_focus();
+                }
+                if cmd && i.modifiers.shift && i.key_pressed(egui::Key::G) {
+                    self.state.open_stage_tab(StageTab::Graph);
+                }
+                if cmd && i.modifiers.shift && i.key_pressed(egui::Key::D) {
+                    self.backend.open_daily_note();
                 }
                 if cmd && i.key_pressed(egui::Key::Backtick) {
                     self.state.show_terminal = !self.state.show_terminal;
@@ -401,7 +561,9 @@ impl CinderApp {
                 }
             }
             if cmd && i.modifiers.shift && i.key_pressed(egui::Key::F) {
+                self.state.show_settings_modal = false;
                 self.state.show_sidebar = true;
+                self.state.sidebar_tab = SidebarTab::Chats;
                 self.state.show_session_filter = true;
             }
             if cmd && i.key_pressed(egui::Key::K) {
@@ -414,7 +576,38 @@ impl CinderApp {
                 if self.state.show_settings_modal {
                     self.state.show_settings_modal = false;
                 } else {
-                    self.state.open_settings(self.state.settings_tab);
+                    self.state.open_settings_hub();
+                }
+            }
+            let question_pressed = !wants_kbd
+                && !self.state.show_cmd_palette
+                && i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Text(t) if t == "?"));
+            if (cmd && i.key_pressed(egui::Key::Slash)) || question_pressed {
+                self.state.show_shortcuts_modal = !self.state.show_shortcuts_modal;
+            }
+            if self.state.show_settings_modal
+                && self.state.settings_in_hub
+                && self.state.settings_search.trim().is_empty()
+                && !wants_kbd
+                && !self.state.show_cmd_palette
+                && !self.state.show_shortcuts_modal
+            {
+                if i.key_pressed(egui::Key::Num1) {
+                    self.state.open_settings(SettingsTab::PrivacySecurity);
+                } else if i.key_pressed(egui::Key::Num2) {
+                    self.state.open_models_settings(ModelsSubTab::Providers);
+                } else if i.key_pressed(egui::Key::Num3) {
+                    self.state.open_settings(SettingsTab::General);
+                } else if i.key_pressed(egui::Key::Num4) {
+                    self.state.open_models_settings(ModelsSubTab::Vault);
+                } else if i.key_pressed(egui::Key::Num5) {
+                    self.state.open_agent_settings(AgentSubTab::Autonomy);
+                } else if i.key_pressed(egui::Key::Num6) {
+                    self.state.open_agent_settings(AgentSubTab::Memory);
+                } else if i.key_pressed(egui::Key::Slash) && !cmd {
+                    self.state.focus_settings_search_next = true;
                 }
             }
             if cmd && i.key_pressed(egui::Key::S) {
@@ -429,7 +622,7 @@ impl CinderApp {
                     }
                 }
             }
-            if self.state.main_view == MainView::Chat
+            if !self.state.show_settings_modal
                 && self.state.show_workbench
                 && self.state.stage_tab == StageTab::Editor
             {
@@ -445,11 +638,25 @@ impl CinderApp {
                 }
             }
             if i.key_pressed(egui::Key::Escape) {
-                self.state.show_cmd_palette = false;
-                self.state.close_transient_popovers();
-                self.state.show_settings_modal = false;
-                self.state.prompt_modal = crate::app_state::PromptModal::None;
-                self.state.dragging_explorer_item = None;
+                if self.state.show_shortcuts_modal {
+                    self.state.show_shortcuts_modal = false;
+                } else if self.state.show_onboarding_wizard {
+                    self.state.show_onboarding_wizard = false;
+                    self.state.onboarding_dismissed_session = true;
+                } else if self.state.show_cmd_palette {
+                    self.state.show_cmd_palette = false;
+                } else if !matches!(self.state.prompt_modal, crate::app_state::PromptModal::None) {
+                    self.state.prompt_modal = crate::app_state::PromptModal::None;
+                } else if self.state.show_settings_modal
+                    && !self.state.settings_in_hub
+                    && self.state.settings_search.trim().is_empty()
+                {
+                    self.state.settings_in_hub = true;
+                } else {
+                    self.state.close_transient_popovers();
+                    self.state.show_settings_modal = false;
+                    self.state.dragging_explorer_item = None;
+                }
             }
 
             let ctrl_active = cmd;
@@ -517,8 +724,7 @@ impl CinderApp {
             }
         }
 
-        let can_paste_in_chat = self.state.main_view == MainView::Chat
-            && !self.state.show_settings_modal
+        let can_paste_in_chat = !self.state.show_settings_modal
             && !self.state.show_cmd_palette
             && (self.state.composer_focused || !wants_kbd);
 
@@ -553,8 +759,7 @@ impl CinderApp {
                 any_attached = true;
             }
             if any_attached {
-                self.state.main_view = MainView::Chat;
-                self.state.show_settings_modal = false;
+                self.state.return_to_workspace();
                 self.state.show_cmd_palette = false;
                 ctx.request_repaint();
             }
@@ -572,12 +777,15 @@ impl eframe::App for CinderApp {
             self.backend.save_text_as(suggested_name, code_body);
         }
 
-        let ui_cfg = self
+        let mut ui_cfg = self
             .state
             .snap
             .as_ref()
             .map(|s| s.settings.ui.clone())
             .unwrap_or_default();
+        if let Some(ref t) = self.theme_override {
+            ui_cfg.theme = t.clone();
+        }
         let theme_key = format!(
             "{}|{}|{}",
             ui_cfg.theme, ui_cfg.accent_color, ui_cfg.font_scale
@@ -587,38 +795,37 @@ impl eframe::App for CinderApp {
             apply_palette(ctx, &p);
             self.last_applied_theme_key = theme_key;
         }
+        #[cfg(windows)]
+        {
+            let dwm_key = [p.border.r(), p.border.g(), p.border.b()];
+            if self.last_dwm_border_key != Some(dwm_key) && apply_win32_window_rounding(p.border) {
+                self.last_dwm_border_key = Some(dwm_key);
+            }
+        }
 
-        // App-styled frameless Title / Menu Bar with single 1px bottom hairline separator
+        // Seamless spatial canvas & single top ambient glow painted behind all panels
+        let bg_painter = ctx.layer_painter(egui::LayerId::background());
+        let screen_rect = ctx.screen_rect();
+        bg_painter.rect_filled(screen_rect, CornerRadius::ZERO, p.bg);
+        paint_spatial_ambient_glow(&bg_painter, screen_rect, &p);
+
+        // Spatial Floating Top Pill Strip (transparent over seamless canvas)
         egui::TopBottomPanel::top("cinder_topbar")
-            .exact_height(if cfg!(target_os = "macos") { 34.0 } else { 30.0 })
-            .show_separator_line(true)
+            .exact_height(if cfg!(target_os = "macos") { 50.0 } else { 48.0 })
+            .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(p.bg_sidebar)
+                    .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(8, 3)),
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
                 sidebar::render_topbar(ctx, ui, &mut self.state, &self.backend, &p);
             });
 
         if self.state.show_settings_modal {
-            egui::SidePanel::left("cinder_settings_rail")
-                .resizable(false)
-                .exact_width(242.0)
-                .show_separator_line(true)
-                .frame(
-                    Frame::new()
-                        .fill(p.bg_sidebar)
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin::ZERO),
-                )
-                .show(ctx, |ui| {
-                    settings::render_settings_rail(ui, &mut self.state, &p);
-                });
-
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
+                .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
                 .show(ctx, |ui| {
                     settings::render_settings_content(
                         ctx,
@@ -629,106 +836,149 @@ impl eframe::App for CinderApp {
                     );
                 });
         } else {
-            // Left Navigation Sidebar
+            let mut sidebar_rect_opt: Option<egui::Rect> = None;
+            let mut workbench_rect_opt: Option<egui::Rect> = None;
+            let mut chat_rect_opt: Option<egui::Rect> = None;
+
+            // Left Floating Drawer ([Chats | Files])
             if self.state.show_sidebar {
-                egui::SidePanel::left("cinder_left_sidebar")
+                let sb_resp = egui::SidePanel::left("cinder_left_sidebar")
                     .resizable(true)
                     .default_width(self.state.sidebar_width)
-                    .width_range(196.0..=340.0)
-                    .show_separator_line(true)
+                    .width_range(216.0..=360.0)
+                    .show_separator_line(false)
                     .frame(
                         Frame::new()
-                            .fill(p.bg_sidebar)
+                            .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
-                            .inner_margin(Margin::ZERO),
+                            .inner_margin(Margin {
+                                left: 10,
+                                right: 4,
+                                top: 2,
+                                bottom: 10,
+                            }),
                     )
                     .show(ctx, |ui| {
-                        sidebar::render_left_sidebar(ui, &mut self.state, &self.backend, &p);
+                        floating_drawer_frame(&p).show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            sidebar::render_left_sidebar(ui, &mut self.state, &self.backend, &p);
+                        });
                     });
+                sidebar_rect_opt = Some(sb_resp.response.rect);
             }
 
-            let mut explorer_rect_opt: Option<egui::Rect> = None;
-            let mut workbench_rect_opt: Option<egui::Rect> = None;
-            if self.state.main_view == MainView::Chat {
-                // Far-Right Workspace File Explorer (only in Chat view)
-                if self.state.show_explorer {
-                    let exp_resp = egui::SidePanel::right("cinder_right_explorer")
-                        .resizable(true)
-                        .default_width(self.state.explorer_width)
-                        .width_range(185.0..=400.0)
-                        .show_separator_line(true)
-                        .frame(
-                            Frame::new()
-                                .fill(p.bg_sidebar)
-                                .stroke(Stroke::NONE)
-                                .inner_margin(Margin::ZERO),
-                        )
-                        .show(ctx, |ui| {
-                            explorer::render_explorer_panel(ui, &mut self.state, &self.backend, &p);
-                        });
-                    explorer_rect_opt = Some(exp_resp.response.rect);
-                }
+            // Spatial Primary Canvas (Zen Chat center OR Stage floating drawer)
+            match self.state.workspace_focus {
+                WorkspaceFocus::Chat => {
+                    if self.state.show_workbench {
+                        let max_wb_w = (ctx.screen_rect().width() * 0.58).max(460.0);
+                        let wb_resp = egui::SidePanel::right("cinder_workbench_stage")
+                            .resizable(true)
+                            .default_width(
+                                (ctx.screen_rect().width() * 0.37).clamp(360.0, max_wb_w),
+                            )
+                            .width_range(340.0..=max_wb_w)
+                            .show_separator_line(false)
+                            .frame(
+                                Frame::new()
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .inner_margin(Margin {
+                                        left: 4,
+                                        right: 10,
+                                        top: 2,
+                                        bottom: 10,
+                                    }),
+                            )
+                            .show(ctx, |ui| {
+                                floating_drawer_frame(&p).show(ui, |ui| {
+                                    ui.set_min_size(ui.available_size());
+                                    render_coding_stage(ctx, ui, &mut self.state, &self.backend, &p);
+                                });
+                            });
+                        workbench_rect_opt = Some(wb_resp.response.rect);
+                    }
 
-                // Middle-Right Coding Stage (Editor, Artifacts, Diffs)
-                if self.state.show_workbench {
-                    let max_wb_w = (ctx.screen_rect().width() * 0.58).max(460.0);
-                    let wb_resp = egui::SidePanel::right("cinder_workbench_stage")
-                        .resizable(true)
-                        .default_width((ctx.screen_rect().width() * 0.34).clamp(360.0, max_wb_w))
-                        .width_range(340.0..=max_wb_w)
-                        .show_separator_line(true)
+                    let cp_resp = egui::CentralPanel::default()
+                        .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
+                        .show(ctx, |ui| {
+                            chat::render_chat_column(ctx, ui, &mut self.state, &self.backend, &p);
+                        });
+                    chat_rect_opt = Some(cp_resp.response.rect);
+                }
+                WorkspaceFocus::Stage => {
+                    if self.state.dock_chat_when_stage_focused {
+                        let max_chat_w = (ctx.screen_rect().width() * 0.50).max(380.0);
+                        let ch_resp = egui::SidePanel::right("cinder_docked_chat")
+                            .resizable(true)
+                            .default_width(
+                                (ctx.screen_rect().width() * 0.34).clamp(320.0, max_chat_w),
+                            )
+                            .width_range(300.0..=max_chat_w)
+                            .show_separator_line(false)
+                            .frame(
+                                Frame::new()
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .inner_margin(Margin {
+                                        left: 4,
+                                        right: 10,
+                                        top: 2,
+                                        bottom: 10,
+                                    }),
+                            )
+                            .show(ctx, |ui| {
+                                floating_drawer_frame(&p).show(ui, |ui| {
+                                    ui.set_min_size(ui.available_size());
+                                    chat::render_chat_column(
+                                        ctx,
+                                        ui,
+                                        &mut self.state,
+                                        &self.backend,
+                                        &p,
+                                    );
+                                });
+                            });
+                        chat_rect_opt = Some(ch_resp.response.rect);
+                    }
+
+                    let left_m = if self.state.show_sidebar { 4 } else { 10 };
+                    let right_m = if self.state.dock_chat_when_stage_focused {
+                        4
+                    } else {
+                        10
+                    };
+                    let wb_resp = egui::CentralPanel::default()
                         .frame(
                             Frame::new()
-                                .fill(p.bg_elev)
-                                .stroke(Stroke::NONE)
-                                .inner_margin(Margin::ZERO),
+                                .fill(Color32::TRANSPARENT)
+                                .inner_margin(Margin {
+                                    left: left_m,
+                                    right: right_m,
+                                    top: 2,
+                                    bottom: 10,
+                                }),
                         )
                         .show(ctx, |ui| {
-                            render_coding_stage(ctx, ui, &mut self.state, &self.backend, &p);
+                            paint_spatial_ambient_glow(ui.painter(), ui.max_rect(), &p);
+                            floating_drawer_frame(&p).show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                render_coding_stage(ctx, ui, &mut self.state, &self.backend, &p);
+                            });
                         });
                     workbench_rect_opt = Some(wb_resp.response.rect);
                 }
             }
 
-            // Center Full-Canvas Workspace View
-            egui::CentralPanel::default()
-                .frame(Frame::new().fill(p.bg).inner_margin(Margin::ZERO))
-                .show(ctx, |ui| match self.state.main_view {
-                    MainView::Chat => {
-                        chat::render_chat_column(ctx, ui, &mut self.state, &self.backend, &p);
-                    }
-                    MainView::Automations => {
-                        customizations::render_automations_page(
-                            ctx,
-                            ui,
-                            &mut self.state,
-                            &self.backend,
-                            &p,
-                        );
-                    }
-                    MainView::Forge(tab) => {
-                        forge::render_forge_page(ctx, ui, &mut self.state, &self.backend, &p, tab);
-                    }
-                    MainView::Customizations(tab) => {
-                        customizations::render_customizations_page(
-                            ctx,
-                            ui,
-                            &mut self.state,
-                            &self.backend,
-                            &p,
-                            tab,
-                        );
-                    }
-                });
-
-            // In-app File Explorer Drag & Drop -> attach to Chat or open in Editor
+            // In-app File Tree Drag & Drop -> attach to Chat or open in Editor
             if let Some((drag_rel, is_dir)) = self.state.dragging_explorer_item.clone() {
                 if let Some(pos) = ctx.pointer_interact_pos().or_else(|| ctx.pointer_hover_pos()) {
                     let over_wb = workbench_rect_opt.map(|r| r.contains(pos)).unwrap_or(false);
-                    let over_exp = explorer_rect_opt.map(|r| r.contains(pos)).unwrap_or(false);
+                    let over_sb = sidebar_rect_opt.map(|r| r.contains(pos)).unwrap_or(false);
+                    let over_chat = chat_rect_opt.map(|r| r.contains(pos)).unwrap_or(false);
                     let tip = if over_wb && !is_dir {
                         format!("Drop to open {drag_rel} in Editor")
-                    } else if !over_exp {
+                    } else if over_chat || !over_sb {
                         format!("Drop to attach {drag_rel} to Chat")
                     } else {
                         drag_rel.clone()
@@ -753,7 +1003,7 @@ impl eframe::App for CinderApp {
                         self.state.dragging_explorer_item = None;
                         if over_wb && !is_dir {
                             self.backend.load_workspace_file(drag_rel);
-                        } else if !over_exp {
+                        } else if over_chat || !over_sb {
                             let ws_root = self
                                 .state
                                 .snap
@@ -779,6 +1029,10 @@ impl eframe::App for CinderApp {
 
         // Command Palette, Prompt Modals, Lightbox, Toasts
         modals::render_modals_and_toasts(ctx, &mut self.state, &self.backend, &p);
+
+        if let Some(target) = markdown::take_clicked_wikilink(ctx) {
+            self.state.navigate_to_wikilink(&self.backend, &target);
+        }
 
         // Native OS Drag-and-Drop Overlay when hovering files over window
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -839,47 +1093,95 @@ fn render_coding_stage(
         .map(|s| s.artifacts.len())
         .unwrap_or(0);
 
-    pane_header(ui, p, |ui| {
-        if underline_tab(ui, p, state.stage_tab == StageTab::Editor, "Editor").clicked() {
-            state.stage_tab = StageTab::Editor;
-        }
-        let art_lbl = if art_count > 0 {
-            format!("Artifacts ({art_count})")
-        } else {
-            "Artifacts".into()
-        };
-        if underline_tab(ui, p, state.stage_tab == StageTab::Artifacts, &art_lbl).clicked() {
-            state.stage_tab = StageTab::Artifacts;
-        }
-        if underline_tab(ui, p, state.stage_tab == StageTab::Diffs, "Diffs").clicked() {
-            state.stage_tab = StageTab::Diffs;
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, p, Icon::Close, false, "Close Stage (Ctrl+E)").clicked() {
-                state.show_workbench = false;
-            }
-            if icon_button(
-                ui,
-                p,
-                Icon::Terminal,
-                state.show_terminal,
-                "Toggle Terminal (Ctrl+`)",
-            )
-            .clicked()
-            {
-                state.show_terminal = !state.show_terminal;
-                if state.show_terminal {
+    Frame::new()
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if underline_tab(ui, p, state.stage_tab == StageTab::Editor, "Editor").clicked() {
                     state.stage_tab = StageTab::Editor;
                 }
-            }
-            if let Some(ref snap) = state.snap {
-                if snap.server_status.running {
-                    badge(ui, "VRAM Live", p.green, p.bg_card);
+                let art_lbl = if art_count > 0 {
+                    format!("Artifacts ({art_count})")
+                } else {
+                    "Artifacts".into()
+                };
+                if underline_tab(ui, p, state.stage_tab == StageTab::Artifacts, &art_lbl).clicked() {
+                    state.stage_tab = StageTab::Artifacts;
                 }
-            }
+                if underline_tab(ui, p, state.stage_tab == StageTab::Diffs, "Diffs").clicked() {
+                    state.stage_tab = StageTab::Diffs;
+                }
+                if underline_tab(ui, p, state.stage_tab == StageTab::Graph, "Graph").clicked() {
+                    state.stage_tab = StageTab::Graph;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, p, Icon::Close, false, "Close Stage (Ctrl+E)").clicked() {
+                        state.close_workbench();
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        Icon::Terminal,
+                        state.show_terminal,
+                        "Toggle Terminal (Ctrl+`)",
+                    )
+                    .clicked()
+                    {
+                        state.show_terminal = !state.show_terminal;
+                        if state.show_terminal {
+                            state.stage_tab = StageTab::Editor;
+                        }
+                    }
+                    if state.workspace_focus == WorkspaceFocus::Stage {
+                        if theme::ghost_button(
+                            ui,
+                            p,
+                            egui::RichText::new("Dock").small().color(p.muted),
+                        )
+                        .on_hover_text("Return Chat to center canvas (Ctrl+Shift+W)")
+                        .clicked()
+                        {
+                            state.toggle_workspace_focus();
+                        }
+                        if theme::ghost_button(
+                            ui,
+                            p,
+                            egui::RichText::new(if state.dock_chat_when_stage_focused {
+                                "Hide Chat"
+                            } else {
+                                "Show Chat"
+                            })
+                            .small()
+                            .color(p.accent_hot),
+                        )
+                        .on_hover_text("Toggle docked Chat side pane")
+                        .clicked()
+                        {
+                            state.dock_chat_when_stage_focused =
+                                !state.dock_chat_when_stage_focused;
+                        }
+                    } else if theme::ghost_button(
+                        ui,
+                        p,
+                        egui::RichText::new("Expand").small().color(p.muted),
+                    )
+                    .on_hover_text("Promote Stage to center canvas (Ctrl+Shift+W)")
+                    .clicked()
+                    {
+                        state.toggle_workspace_focus();
+                    }
+                    if let Some(ref snap) = state.snap {
+                        if snap.server_status.running {
+                            badge(ui, "VRAM Live", p.green, p.bg_card);
+                        }
+                    }
+                });
+            });
         });
-    });
+    let div_y = ui.cursor().top();
+    ui.painter()
+        .hline(ui.max_rect().x_range(), div_y, Stroke::new(1.0_f32, p.border));
 
     Frame::new()
         .inner_margin(Margin::symmetric(12, 10))
@@ -888,6 +1190,7 @@ fn render_coding_stage(
             StageTab::Artifacts | StageTab::Diffs => {
                 inspector::render_inspector_view(ctx, ui, state, backend, p)
             }
+            StageTab::Graph => graph::render_graph_view(ctx, ui, state, backend, p),
         });
 }
 
@@ -900,7 +1203,11 @@ fn handle_frameless_resize_edges(ctx: &egui::Context, p: &CinderPalette) {
     ))
     .rect_stroke(
         screen,
-        CornerRadius::ZERO,
+        if is_maximized {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(8)
+        },
         Stroke::new(1.0_f32, p.border),
         egui::StrokeKind::Inside,
     );
@@ -984,5 +1291,214 @@ mod tests {
         assert!(icon.width >= 16);
         assert!(icon.height >= 16);
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_headless(
+        preset: demo::DemoPreset,
+        theme: &str,
+    ) -> (egui::Context, GuiState, Arc<BackendHandle>, CinderPalette, TempDirCleanup) {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx);
+        let dir = std::env::temp_dir()
+            .join(format!("cinder_headless_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create headless temp dir");
+        let cleanup = TempDirCleanup(dir.clone());
+        let backend = BackendHandle::new_for_headless_test(ctx.clone(), &dir);
+        let snap = Arc::new(demo::build_demo_snapshot(preset, theme));
+        let p = CinderPalette::from_ui(&snap.settings.ui);
+        apply_palette(&ctx, &p);
+        let mut state = GuiState::new();
+        state.sync_from_snapshot(&snap);
+        state.snap = Some(snap);
+        (ctx, state, backend, p, cleanup)
+    }
+
+    #[test]
+    fn chat_bubble_hover_produces_zero_layout_shift() {
+        let (ctx, mut state, backend, p, _cleanup) =
+            setup_headless(demo::DemoPreset::Chat, "cinder_forge");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("test_topbar")
+                    .exact_height(48.0)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                        sidebar::render_topbar(ctx, ui, &mut state, &backend, &p);
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chat::render_chat_column(ctx, ui, &mut state, &backend, &p);
+                });
+            });
+        }
+
+        let user_id = egui::Id::new(("test_chat_msg_rect", "demo-msg-user-1"));
+        let asst_id = egui::Id::new(("test_chat_msg_rect", "demo-msg-asst-1"));
+        let bar_id = egui::Id::new(("test_chat_toolbar_rect", "demo-msg-user-1"));
+
+        let user_rect_idle = ctx
+            .data(|d| d.get_temp::<egui::Rect>(user_id))
+            .expect("user message rect should be recorded");
+        let asst_rect_idle = ctx
+            .data(|d| d.get_temp::<egui::Rect>(asst_id))
+            .expect("assistant message rect should be recorded");
+        let toolbar_idle = ctx
+            .data(|d| d.get_temp::<Option<egui::Rect>>(bar_id))
+            .flatten();
+        assert!(
+            toolbar_idle.is_none(),
+            "hover toolbar should not render when pointer is away"
+        );
+
+        let hover_pos = user_rect_idle.center();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(hover_pos)],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("test_topbar")
+                    .exact_height(48.0)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                        sidebar::render_topbar(ctx, ui, &mut state, &backend, &p);
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    chat::render_chat_column(ctx, ui, &mut state, &backend, &p);
+                });
+            });
+        }
+
+        let user_rect_hover = ctx
+            .data(|d| d.get_temp::<egui::Rect>(user_id))
+            .expect("user message rect should stay recorded on hover");
+        let asst_rect_hover = ctx
+            .data(|d| d.get_temp::<egui::Rect>(asst_id))
+            .expect("assistant message rect should stay recorded on hover");
+        let toolbar_hover = ctx
+            .data(|d| d.get_temp::<Option<egui::Rect>>(bar_id))
+            .flatten();
+
+        assert!(
+            (user_rect_hover.top() - user_rect_idle.top()).abs() < 0.5,
+            "user bubble top shifted on hover: idle={} vs hover={}",
+            user_rect_idle.top(),
+            user_rect_hover.top()
+        );
+        assert!(
+            (user_rect_hover.height() - user_rect_idle.height()).abs() < 0.5,
+            "user bubble height shifted on hover: idle={} vs hover={}",
+            user_rect_idle.height(),
+            user_rect_hover.height()
+        );
+        assert!(
+            (asst_rect_hover.top() - asst_rect_idle.top()).abs() < 0.5,
+            "assistant message top shifted when user bubble hovered: idle={} vs hover={}",
+            asst_rect_idle.top(),
+            asst_rect_hover.top()
+        );
+        assert!(
+            toolbar_hover.is_some_and(|r| r.width() > 40.0 && r.height() > 12.0),
+            "floating action pill should render on hover, got {toolbar_hover:?}"
+        );
+    }
+
+    #[test]
+    fn bento_control_hub_renders_cleanly_across_viewports_and_themes() {
+        let viewports = [(960.0_f32, 640.0_f32), (1280.0, 800.0), (1560.0, 960.0)];
+        let themes = [
+            "cinder_forge",
+            "singularity_obsidian",
+            "nordic_slate",
+            "paper_light",
+        ];
+
+        for &(w, h) in &viewports {
+            for &theme in &themes {
+                let (ctx, mut state, backend, p, _cleanup) =
+                    setup_headless(demo::DemoPreset::Hub, theme);
+                state.open_settings_hub();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                let mut last_shapes = 0usize;
+                for _ in 0..2 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        egui::TopBottomPanel::top("test_topbar")
+                            .exact_height(48.0)
+                            .show_separator_line(false)
+                            .show(ctx, |ui| {
+                                sidebar::render_topbar(ctx, ui, &mut state, &backend, &p);
+                            });
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            settings::render_settings_content(
+                                ctx,
+                                ui,
+                                &mut state,
+                                &backend,
+                                &p,
+                            );
+                        });
+                    });
+                    last_shapes = out.shapes.len();
+                }
+                assert!(
+                    last_shapes > 10,
+                    "hub produced unexpectedly few shapes ({last_shapes}) at {w}x{h} on {theme}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn composer_stays_compact_across_widths() {
+        for &(w, h) in &[(960.0_f32, 640.0_f32), (1280.0, 800.0)] {
+            let (ctx, mut state, backend, p, _cleanup) =
+                setup_headless(demo::DemoPreset::Chat, "cinder_forge");
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        chat::render_chat_column(ctx, ui, &mut state, &backend, &p);
+                    });
+                });
+            }
+            let rect = ctx
+                .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test_composer_rect")))
+                .expect("composer rect should be recorded");
+            assert!(
+                rect.width() >= 300.0,
+                "composer collapsed horizontally at {w}x{h}: {rect:?}"
+            );
+            assert!(
+                (55.0..=220.0).contains(&rect.height()),
+                "composer height out of compact bounds at {w}x{h}: {rect:?}"
+            );
+        }
     }
 }

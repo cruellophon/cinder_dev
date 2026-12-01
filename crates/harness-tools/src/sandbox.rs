@@ -400,41 +400,44 @@ pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> anyhow:
             )
         } else {
             #[cfg(not(windows))]
-            let mapped = if p.is_absolute()
-                && !candidate_raw.starts_with("//")
-                && !p.starts_with(&clean_canon_root)
-                && !p.starts_with(workspace_root)
-                && !p.starts_with(&strip_verbatim_prefix(workspace_root.to_path_buf()))
             {
-                let rel = candidate_raw.trim_start_matches('/').replace('\\', "/");
-                if !rel.is_empty()
-                    && !Path::new(&rel)
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir))
-                    && !p.exists()
+                let mapped = if p.is_absolute()
+                    && !candidate_raw.starts_with("//")
+                    && !p.starts_with(&clean_canon_root)
+                    && !p.starts_with(workspace_root)
+                    && !p.starts_with(&strip_verbatim_prefix(workspace_root.to_path_buf()))
                 {
-                    let ws_probe = clean_canon_root.join(&rel);
-                    let os_parent_exists = p
-                        .parent()
-                        .is_some_and(|pp| pp != Path::new("/") && pp.exists());
-                    let ws_parent_exists = ws_probe
-                        .parent()
-                        .is_some_and(|wp| wp != clean_canon_root && wp.exists());
-                    if ws_probe.exists() || (!os_parent_exists && ws_parent_exists) {
-                        Some(PathBuf::from(rel))
+                    let rel = candidate_raw.trim_start_matches('/').replace('\\', "/");
+                    if !rel.is_empty()
+                        && !Path::new(&rel)
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir))
+                        && !p.exists()
+                    {
+                        let ws_probe = clean_canon_root.join(&rel);
+                        let os_parent_exists = p
+                            .parent()
+                            .is_some_and(|pp| pp != Path::new("/") && pp.exists());
+                        let ws_parent_exists = ws_probe
+                            .parent()
+                            .is_some_and(|wp| wp != clean_canon_root && wp.exists());
+                        if ws_probe.exists() || (!os_parent_exists && ws_parent_exists) {
+                            Some(PathBuf::from(rel))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
+                mapped.unwrap_or_else(|| p.to_path_buf())
+            }
             #[cfg(windows)]
-            let mapped: Option<PathBuf> = None;
-
-            mapped.unwrap_or_else(|| p.to_path_buf())
+            {
+                p.to_path_buf()
+            }
         }
     };
     let candidate = candidate_buf.as_path();
@@ -537,12 +540,10 @@ pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> anyhow:
     let mut probe = joined.as_path();
     let existing = loop {
         if let Ok(meta) = std::fs::symlink_metadata(probe) {
-            if meta.file_type().is_symlink() {
-                if !probe.exists() {
-                    anyhow::bail!(
-                        "Sandbox policy blocked dangling symlink in workspace: '{user_path}'"
-                    );
-                }
+            if meta.file_type().is_symlink() && !probe.exists() {
+                anyhow::bail!(
+                    "Sandbox policy blocked dangling symlink in workspace: '{user_path}'"
+                );
             }
             if probe.exists() {
                 break std::fs::canonicalize(probe)?;
@@ -602,18 +603,18 @@ pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> anyhow:
     Ok(strip_verbatim_prefix(joined))
 }
 
-pub fn extract_pdf_file_text(abs_path: &Path, max_pages: usize) -> anyhow::Result<String> {
+fn extract_pdf_raw_text_and_counts(abs_path: &Path, max_pages: usize) -> anyhow::Result<(String, usize, usize)> {
     let doc = lopdf::Document::load(abs_path)?;
     let pages = doc.get_pages();
     let mut page_nums: Vec<u32> = pages.keys().copied().collect();
     page_nums.sort_unstable();
     let total_pages = page_nums.len();
     page_nums.truncate(max_pages);
+    let extracted_pages = page_nums.len();
 
     let mut out = String::new();
     out.push_str(&format!(
-        "PDF Pages extracted: {}/{total_pages}\n\n",
-        page_nums.len()
+        "PDF Pages extracted: {extracted_pages}/{total_pages}\n\n",
     ));
     for p in page_nums {
         match doc.extract_text(&[p]) {
@@ -637,7 +638,171 @@ pub fn extract_pdf_file_text(abs_path: &Path, max_pages: usize) -> anyhow::Resul
         out.truncate(end);
         out.push_str("\n... [truncated at 24,000 chars]");
     }
-    Ok(out)
+    Ok((out, total_pages, extracted_pages))
+}
+
+pub fn extract_pdf_file_text(abs_path: &Path, max_pages: usize) -> anyhow::Result<String> {
+    Ok(extract_pdf_raw_text_and_counts(abs_path, max_pages)?.0)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PdfStructuredSummary {
+    pub text: String,
+    pub total_pages: usize,
+    pub extracted_pages: usize,
+    pub tasks: Vec<String>,
+    pub submission_files: Vec<String>,
+    pub needs_multimodal: bool,
+    pub quality_reason: Option<String>,
+}
+
+/// Heuristic detector checking if a folder looks like a university course / exercise-sheet workspace.
+pub fn detect_uni_workspace_dir(dir: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "uebung",
+        "übung",
+        "vorlesung",
+        "skript",
+        "tutorium",
+        "blatt",
+        "klausur",
+        "assignment",
+        "homework",
+        "lecture",
+        "exercise",
+        "propar",
+        "wise",
+        "sose",
+    ];
+    let folder_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if MARKERS.iter().any(|m| folder_name.contains(m)) {
+        return true;
+    }
+    if !dir.is_dir() {
+        return false;
+    }
+    let mut has_pdf = false;
+    let mut has_academic_src = false;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for ent in entries.take(80).flatten() {
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if MARKERS.iter().any(|m| name.contains(m)) {
+                return true;
+            }
+            if name.ends_with(".pdf") {
+                has_pdf = true;
+            } else if name.ends_with(".rkt") || name.ends_with(".tex") || name.ends_with(".typ") {
+                has_academic_src = true;
+            }
+        }
+    }
+    has_pdf && has_academic_src
+}
+
+/// Analyzes extracted PDF text to identify tasks, submission filenames, and multimodal fallback signals.
+pub fn analyze_pdf_text_structure(
+    text: &str,
+    total_pages: usize,
+    extracted_pages: usize,
+) -> PdfStructuredSummary {
+    let task_re = regex::Regex::new(
+        r"(?i)\b(?:aufgabe|exercise|task|problem)\s+\d+(?:\s*\([a-z0-9]+\))?",
+    )
+    .ok();
+    let file_re = regex::Regex::new(
+        r"(?i)\b([A-Za-z0-9][A-Za-z0-9_.\-]{1,80}\.(?:rkt|py|java|tex|typ|c|cpp|rs|pdf|zip))\b",
+    )
+    .ok();
+
+    let mut tasks = Vec::new();
+    let mut submission_files = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("--- Page ") {
+            continue;
+        }
+        if let Some(ref re) = task_re {
+            if let Some(m) = re.find(trimmed) {
+                let snippet: String = trimmed[m.start()..].chars().take(90).collect();
+                let item = snippet.trim().to_string();
+                if !tasks.iter().any(|t: &String| t.eq_ignore_ascii_case(&item)) && tasks.len() < 20
+                {
+                    tasks.push(item);
+                }
+            }
+        }
+        if let Some(ref re) = file_re {
+            for cap in re.captures_iter(trimmed) {
+                if let Some(m) = cap.get(1) {
+                    let fname = m.as_str().to_string();
+                    if !submission_files
+                        .iter()
+                        .any(|f: &String| f.eq_ignore_ascii_case(&fname))
+                        && submission_files.len() < 8
+                    {
+                        submission_files.push(fname);
+                    }
+                }
+            }
+        }
+    }
+
+    let replacement_cnt = text.chars().filter(|&c| c == '\u{FFFD}').count();
+    let non_ws_chars = text
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with("PDF Pages extracted:") && !t.starts_with("--- Page ")
+        })
+        .map(|l| l.chars().filter(|c| !c.is_whitespace()).count())
+        .sum::<usize>();
+    let avg_per_page = non_ws_chars.checked_div(extracted_pages).unwrap_or(non_ws_chars);
+
+    let (needs_multimodal, quality_reason) = if total_pages > 6 {
+        (
+            true,
+            Some(format!("PDF has {total_pages} pages (>6)")),
+        )
+    } else if extracted_pages > 0 && avg_per_page < 160 {
+        (
+            true,
+            Some("Low selectable text density (likely diagrams, slides, or math)".into()),
+        )
+    } else if replacement_cnt >= 3 {
+        (
+            true,
+            Some("Detected garbled math/symbol glyphs in extracted PDF text".into()),
+        )
+    } else {
+        (false, None)
+    };
+
+    PdfStructuredSummary {
+        text: text.to_string(),
+        total_pages,
+        extracted_pages,
+        tasks,
+        submission_files,
+        needs_multimodal,
+        quality_reason,
+    }
+}
+
+pub fn extract_pdf_structured(
+    abs_path: &Path,
+    max_pages: usize,
+) -> anyhow::Result<PdfStructuredSummary> {
+    let (text, total_pages, extracted_pages) =
+        extract_pdf_raw_text_and_counts(abs_path, max_pages)?;
+    Ok(analyze_pdf_text_structure(
+        &text,
+        total_pages,
+        extracted_pages,
+    ))
 }
 
 pub fn create_workspace_file(workspace_root: &Path, rel_path: &str) -> anyhow::Result<PathBuf> {
@@ -974,5 +1139,56 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn detect_uni_workspace_dir_identifies_academic_folders_and_ignores_plain_repos() {
+        let base = std::env::temp_dir().join(format!("cinder_uni_detect_{}", uuid::Uuid::new_v4()));
+        let uni_ws = base.join("ProPar_WiSe26");
+        std::fs::create_dir_all(&uni_ws).unwrap();
+        assert!(detect_uni_workspace_dir(&uni_ws));
+
+        let mixed_ws = base.join("HomeworkFolder");
+        std::fs::create_dir_all(&mixed_ws).unwrap();
+        std::fs::write(mixed_ws.join("sheet03.pdf"), b"%PDF").unwrap();
+        std::fs::write(mixed_ws.join("solution.rkt"), b"#lang racket").unwrap();
+        assert!(detect_uni_workspace_dir(&mixed_ws));
+
+        let plain_ws = base.join("my_rust_app");
+        std::fs::create_dir_all(&plain_ws).unwrap();
+        std::fs::write(plain_ws.join("Cargo.toml"), b"[package]\n").unwrap();
+        assert!(!detect_uni_workspace_dir(&plain_ws));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn analyze_pdf_text_structure_extracts_tasks_filenames_and_multimodal_flags() {
+        let rich = "\
+--- Page 1 ---
+Übung 3 · Funktionale Programmierung
+Abgabe als ProPar_Mustermann_Max_03.rkt bis Freitag.
+Aufgabe 1 (Rekursion): Implementiere foldl.
+Aufgabe 2(a): Schreibe einen Endrekursiven Hilfsfall.
+Exercise 3: Compare runtime bounds carefully with detailed derivation and proof steps across all inputs to make text density exceed threshold per page cleanly.
+";
+        let sum = analyze_pdf_text_structure(rich, 2, 1);
+        assert!(sum.tasks.iter().any(|t| t.contains("Aufgabe 1")));
+        assert!(sum.tasks.iter().any(|t| t.contains("Aufgabe 2")));
+        assert!(sum.tasks.iter().any(|t| t.contains("Exercise 3")));
+        assert_eq!(
+            sum.submission_files,
+            vec!["ProPar_Mustermann_Max_03.rkt".to_string()]
+        );
+        assert!(!sum.needs_multimodal);
+
+        let long_doc = analyze_pdf_text_structure(rich, 12, 6);
+        assert!(long_doc.needs_multimodal);
+
+        let low_density = analyze_pdf_text_structure("--- Page 1 ---\n[Diagram]\n", 1, 1);
+        assert!(low_density.needs_multimodal);
+
+        let garbled = analyze_pdf_text_structure("--- Page 1 ---\n\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}", 1, 1);
+        assert!(garbled.needs_multimodal);
     }
 }

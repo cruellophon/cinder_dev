@@ -9,18 +9,18 @@ fi
 BIN_PATH="$1"
 OUT_DIR="$2"
 ARCH_LABEL="$3"
-RAW_VERSION="${4:-0.6.0}"
+RAW_VERSION="${4:-0.10.0}"
 CLEAN_VERSION="${RAW_VERSION#v}"
 NUMERIC_CANDIDATE="${CLEAN_VERSION%%-*}"
 if [[ "$NUMERIC_CANDIDATE" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
   BUNDLE_NUMERIC_VERSION="$NUMERIC_CANDIDATE"
 else
-  BUNDLE_NUMERIC_VERSION="0.6.0"
+  BUNDLE_NUMERIC_VERSION="0.10.0"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-ICO_SRC="$REPO_ROOT/bins/bumbo-app/ui/cinder.ico"
+ICO_SRC="$REPO_ROOT/bins/cinder-app/ui/cinder.ico"
 
 if [ ! -f "$BIN_PATH" ]; then
   echo "Binary not found: $BIN_PATH" >&2
@@ -45,6 +45,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
   <key>CFBundleName</key>
   <string>Cinder</string>
   <key>CFBundleDisplayName</key>
@@ -61,6 +63,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>${CLEAN_VERSION}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -71,7 +75,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Generate macOS .icns icon from bins/bumbo-app/ui/cinder.ico using native macOS tools.
+# Generate macOS .icns icon from bins/cinder-app/ui/cinder.ico using native macOS tools.
 if [ -f "$ICO_SRC" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   (
     ICON_PNG="$STAGE_DIR/cinder_base.png"
@@ -96,3 +100,14 @@ ARCHIVE_PATH="$OUT_DIR/cinder-macos-${ARCH_LABEL}.zip"
 rm -f "$ARCHIVE_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ARCHIVE_PATH"
 echo "Packaged macOS app bundle: $ARCHIVE_PATH"
+
+if command -v hdiutil >/dev/null 2>&1; then
+  DMG_STAGE="$STAGE_DIR/dmg"
+  DMG_PATH="$OUT_DIR/cinder-macos-${ARCH_LABEL}.dmg"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$APP_DIR" "$DMG_STAGE/Cinder.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create -volname "Cinder" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  echo "Packaged macOS disk image: $DMG_PATH"
+fi

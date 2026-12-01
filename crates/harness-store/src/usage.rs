@@ -252,7 +252,7 @@ pub fn default_google_pro_catalog(tier: QuotaTier) -> Vec<ModelCatalogEntry> {
             }),
             reachable: false,
             reachability_reason: String::new(),
-            requires_payment: false,
+            requires_payment: true,
             antigravity_alias: Some("OpenRouter Auto".into()),
         },
     ]
@@ -317,7 +317,7 @@ pub fn compute_catalog_and_quotas(
     }
 
     // Merge verified models discovered from live provider APIs
-    for (_prov_key, verified_list) in &state.verified_provider_models {
+    for verified_list in state.verified_provider_models.values() {
         for vm in verified_list {
             if vm.provider == ProviderKind::GoogleGemini && !is_viable_gemini_chat_model(&vm.id) {
                 continue;
@@ -542,11 +542,21 @@ mod tests {
                 orchestrator: OrchestratorConfig::default(),
                 auto_switch_models: true,
                 fallback_policy: crate::FallbackPolicy::Ask,
+                cloud_outsourcing_policy: crate::CloudOutsourcingPolicy::Autonomous,
+                uni_study_posture: crate::StudyPosture::Adaptive,
                 fallback_chain: Vec::new(),
                 fallback_to_local: false,
                 model_aliases,
                 allowed_runtimes: Vec::new(),
                 trusted_workspaces: Vec::new(),
+                local_only_memory: false,
+                memory_require_approval: true,
+                rag_enable_embeddings: false,
+                rag_embedding_model: String::new(),
+                automations_paused: false,
+                automations_windows_toast: false,
+                local_kv_cache_type: "q8_0".to_string(),
+                model_launch_presets: std::collections::BTreeMap::new(),
             },
             workspaces: Vec::<WorkspaceEntry>::new(),
             sessions: Vec::new(),

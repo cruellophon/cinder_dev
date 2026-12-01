@@ -35,5 +35,5 @@ fn augment_macos_gui_path() {
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     augment_macos_gui_path();
-    bumbo_app::run_cinder_entry()
+    cinder_app::run_cinder_entry()
 }

@@ -6,6 +6,7 @@ pub mod rag;
 pub mod risk;
 pub mod sandbox;
 pub mod software;
+pub mod vault;
 
 pub use git::{
     find_git_root, inspect_git_diff_head, inspect_git_status, parse_git_status_porcelain_v1_branch,
@@ -29,20 +30,22 @@ pub use packages::{
     PluginInstallOutcome, ProjectDependenciesOverview, TempStageDir, ToolchainStatus,
 };
 pub use rag::{
-    build_workspace_index, search_workspace_knowledge, search_workspace_knowledge_with_policy,
-    IndexStats, KnowledgeSearchHit,
+    build_workspace_index, build_workspace_index_with_config, search_workspace_knowledge,
+    search_workspace_knowledge_with_policy, IndexStats, KnowledgeSearchHit, RagEmbedConfig,
 };
 pub use risk::{
     classify_tool_risk, classify_tool_risk_with_context, extract_tool_secret_path,
     is_high_risk_config_write_path, is_sensitive_secret_path,
 };
 pub use sandbox::{
-    clean_latex_pdf_text, create_workspace_dir, create_workspace_file, delete_workspace_entry,
-    extract_pdf_file_text, list_workspace_tree, relative_to_workspace, rename_workspace_entry,
-    resolve_workspace_path, strip_verbatim_prefix, WorkspaceFileNode,
+    analyze_pdf_text_structure, clean_latex_pdf_text, create_workspace_dir, create_workspace_file,
+    delete_workspace_entry, detect_uni_workspace_dir, extract_pdf_file_text,
+    extract_pdf_structured, list_workspace_tree, relative_to_workspace, rename_workspace_entry,
+    resolve_workspace_path, strip_verbatim_prefix, PdfStructuredSummary, WorkspaceFileNode,
 };
 pub use software::{
-    execute_allowed_runtime, run_local_software_spec, runtime_presets, validate_runtime_args,
+    discover_installed_runtimes, execute_allowed_runtime, run_local_software_spec, runtime_presets,
+    validate_runtime_args,
 };
 
 use harness_net::{NetworkGate, PrivacyMode};
@@ -135,6 +138,22 @@ fn delegate_research_spec() -> ToolSpec {
     }
 }
 
+fn delegate_expert_spec() -> ToolSpec {
+    ToolSpec {
+        name: "delegate_expert".into(),
+        description: "Outsource a hard reasoning, formal proof, tricky bug diagnosis, or deep code/PDF review sub-task to the strongest reachable cloud expert model (e.g. Gemini Pro / Sonnet) in Hybrid Mode, returning a verified analysis back to you.".into(),
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {
+                "task": { "type": "string", "description": "Focused sub-problem or verification question for the expert model." },
+                "context": { "type": "string", "description": "Optional relevant code snippet, failing error output, or proof draft." },
+                "focus_paths": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace files to inspect read-only." }
+            },
+            "required": ["task"]
+        }),
+    }
+}
+
 fn web_search_spec() -> ToolSpec {
     ToolSpec {
         name: "web_search".into(),
@@ -163,23 +182,8 @@ pub fn fetch_url_spec() -> ToolSpec {
     }
 }
 
-pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
-    if mode == AgentMode::Compare {
-        return Vec::new();
-    }
-    if mode == AgentMode::Chat {
-        let mut chat_specs = vec![switch_mode_spec(), vision_subagent_spec()];
-        if allow_web {
-            chat_specs.push(delegate_research_spec());
-            chat_specs.push(web_search_spec());
-            chat_specs.push(fetch_url_spec());
-        }
-        return chat_specs;
-    }
-
-    let mut specs = vec![
-        switch_mode_spec(),
-        vision_subagent_spec(),
+fn readonly_workspace_specs() -> Vec<ToolSpec> {
+    vec![
         ToolSpec {
             name: "list_dir".into(),
             description: "List files and folders inside a workspace directory.".into(),
@@ -230,7 +234,7 @@ pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search_knowledge".into(),
-            description: "100% offline semantic + BM25 search across indexed workspace docs, code, and PDFs.".into(),
+            description: "100% offline semantic + BM25 search across indexed workspace docs, code, and PDFs (with Obsidian graph boost).".into(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -240,6 +244,46 @@ pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
                 "required": ["query"]
             }),
         },
+        ToolSpec {
+            name: "vault_query".into(),
+            description: "Read-only query over the workspace Obsidian/Markdown vault graph: backlinks, outgoing [[wikilinks]], #tags, frontmatter outline, orphan notes, or note search.".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["summary", "backlinks", "links", "tag", "note", "orphans"],
+                        "description": "Query mode (default: summary)."
+                    },
+                    "note": { "type": "string", "description": "Note path, stem, title, or alias (for backlinks/links/note)." },
+                    "tag": { "type": "string", "description": "Tag name with or without '#' (for tag mode)." },
+                    "query": { "type": "string", "description": "Keyword search across note titles, tags, aliases, and headings." },
+                    "limit": { "type": "integer", "description": "Max items to return (default 12)." }
+                }
+            }),
+        },
+    ]
+}
+
+pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
+    if mode == AgentMode::Compare {
+        return Vec::new();
+    }
+    if mode == AgentMode::Chat {
+        let mut chat_specs = vec![switch_mode_spec(), vision_subagent_spec()];
+        chat_specs.extend(readonly_workspace_specs());
+        if allow_web {
+            chat_specs.push(delegate_research_spec());
+            chat_specs.push(delegate_expert_spec());
+            chat_specs.push(web_search_spec());
+            chat_specs.push(fetch_url_spec());
+        }
+        return chat_specs;
+    }
+
+    let mut specs = vec![switch_mode_spec(), vision_subagent_spec()];
+    specs.extend(readonly_workspace_specs());
+    specs.extend([
         delegate_research_spec(),
         ToolSpec {
             name: "ask_user".into(),
@@ -296,7 +340,72 @@ pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
                 "required": ["title", "kind", "content"]
             }),
         },
-    ];
+        ToolSpec {
+            name: "memory_manage".into(),
+            description: "Read or update bounded persistent memory across sessions (`USER.md` for global user preferences, `MEMORY.md` for workspace conventions). Secrets and instruction overrides are automatically scrubbed.".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "add", "replace", "remove"] },
+                    "scope": { "type": "string", "enum": ["user", "workspace"], "description": "Target USER.md (user) or workspace MEMORY.md (workspace)." },
+                    "content": { "type": "string", "description": "Concise fact or preference to store." },
+                    "old_text": { "type": "string", "description": "Substring to replace or remove (for replace/remove)." },
+                    "summary": { "type": "string", "description": "Short human-readable change note." }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolSpec {
+            name: "search_past_sessions".into(),
+            description: "Offline BM25 search across historical Cinder conversations to recall prior debugging solutions, architecture decisions, and commands.".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or topic from past sessions." },
+                    "workspace_only": { "type": "boolean", "description": "Restrict to conversations in the active workspace (default false)." },
+                    "limit": { "type": "integer", "description": "Max sessions to return (default 5)." }
+                },
+                "required": ["query"]
+            }),
+        },
+    ]);
+
+    if !matches!(mode, AgentMode::Chat | AgentMode::Compare) {
+        specs.push(ToolSpec {
+            name: "manage_skill".into(),
+            description: "Approval-gated creation, update, or deletion of a reusable slash skill (.cinder/skills/<slug>.md or global SKILL.md), tracked in the SHA-256 skill ledger.".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update", "delete"] },
+                    "scope": { "type": "string", "enum": ["workspace", "global"], "description": "Target workspace .cinder/skills/ (default) or global skills." },
+                    "slug": { "type": "string", "description": "Kebab-case slash identifier without '/'." },
+                    "name": { "type": "string", "description": "Display title of the skill." },
+                    "description": { "type": "string", "description": "One-sentence summary." },
+                    "recommended_mode": { "type": "string", "enum": ["auto", "plan", "agent", "orchestrator", "chat"] },
+                    "prompt_template": { "type": "string", "description": "Reusable step-by-step instructions (supports {input})." }
+                },
+                "required": ["action", "slug"]
+            }),
+        });
+        specs.push(ToolSpec {
+            name: "schedule_task".into(),
+            description: "Manage local cron automations (runs while Cinder is open with launch catch-up): list, create, pause, resume, or delete scheduled read-only AI briefs or safe Zero-LLM checks.".into(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create", "pause", "resume", "delete"] },
+                    "title": { "type": "string", "description": "Short job title." },
+                    "cron_expr": { "type": "string", "description": "5-field cron (e.g. '0 9 * * 1-5') or alias (@hourly, @daily, @weekly, every 15m)." },
+                    "mode": { "type": "string", "enum": ["agent_readonly", "zero_llm_script"], "description": "Read-only agent brief or safe no-LLM script check." },
+                    "prompt_or_command": { "type": "string", "description": "Read-only prompt OR safe command (vault:summary, vault:orphans, rag:reindex, git status, cargo check/test, pytest, runtime:<id>)." },
+                    "delivery": { "type": "string", "enum": ["inbox_only", "daily_note"] },
+                    "job_id": { "type": "string", "description": "Target job ID for pause/resume/delete." }
+                },
+                "required": ["action"]
+            }),
+        });
+    }
 
     if mode == AgentMode::Plan {
         specs.push(ToolSpec {
@@ -358,22 +467,19 @@ pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
         });
         specs.push(ToolSpec {
             name: "verify_workspace".into(),
-            description: if cfg!(windows) {
-                "Run a verification command (e.g. cargo check, python -m py_compile, pytest) after edits inside the active workspace (Windows already runs inside PowerShell).".into()
-            } else {
-                "Run a verification command (e.g. cargo check, python3 -m py_compile, pytest) after edits inside the active workspace (runs via `sh -c`).".into()
-            },
+            description: "Run a safe compile/syntax/test verification check inside the active workspace (runs automatically without pausing for supported verifiers: Rust, Racket, Python, Java, LaTeX, Typst, C/C++). Omit `command` (or pass 'auto') to auto-detect from `target_file` or workspace files.".into(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string" }
-                },
-                "required": ["command"]
+                    "command": { "type": "string", "description": "Optional explicit verification command (or 'auto' to auto-detect)." },
+                    "target_file": { "type": "string", "description": "Optional workspace-relative file to verify (e.g. 'aufgaben.rkt', 'main.py', 'sheet.tex')." }
+                }
             }),
         });
     }
 
     if allow_web {
+        specs.push(delegate_expert_spec());
         specs.push(web_search_spec());
         specs.push(fetch_url_spec());
     }
@@ -392,7 +498,8 @@ pub fn filter_tools_by_modules(specs: Vec<ToolSpec>, enabled_modules: &[String])
             "write_file" | "edit_file" => has("fs_write"),
             "run_command" | "verify_workspace" => has("shell"),
             "search_knowledge" => has("rag"),
-            "delegate_research" | "delegate_vision" => has("subagents"),
+            "vault_query" => has("rag") || has("fs_read"),
+            "delegate_research" | "delegate_vision" | "delegate_expert" => has("subagents"),
             "web_search" | "fetch_url" => has("web"),
             _ => true,
         })
@@ -575,11 +682,7 @@ pub fn prepare_file_change(
         }
     };
 
-    let diff = TextDiff::from_lines(old_text, &new_content)
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{canonical_rel}"), &format!("b/{canonical_rel}"))
-        .to_string();
+    let diff = compute_unified_diff(&canonical_rel, old_text, &new_content);
 
     Ok(ProposedChange {
         rel_path: canonical_rel,
@@ -589,6 +692,17 @@ pub fn prepare_file_change(
         new_content,
         diff,
     })
+}
+
+pub fn compute_unified_diff(rel_path: &str, old_text: &str, new_text: &str) -> String {
+    if old_text == new_text {
+        return String::new();
+    }
+    TextDiff::from_lines(old_text, new_text)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
+        .to_string()
 }
 
 pub fn apply_file_change(change: &ProposedChange) -> anyhow::Result<ToolExecutionResult> {
@@ -608,6 +722,123 @@ pub fn apply_file_change(change: &ProposedChange) -> anyhow::Result<ToolExecutio
     })
 }
 
+fn format_verify_path_arg(rel: &str) -> Option<String> {
+    let norm = rel.trim().replace('\\', "/");
+    if norm.is_empty()
+        || norm.contains("..")
+        || norm.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | ';'
+                    | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '"'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '%'
+                    | '@'
+                    | '~'
+                    | '\n'
+                    | '\r'
+            )
+        })
+    {
+        return None;
+    }
+    if norm.chars().any(char::is_whitespace) {
+        Some(format!("\"{norm}\""))
+    } else {
+        Some(norm)
+    }
+}
+
+/// Auto-detects a safe single-command syntax/test verifier for a workspace or specific `target_file`.
+pub fn detect_workspace_verify_command(
+    workspace_root: &Path,
+    target_file: Option<&str>,
+) -> Option<String> {
+    if workspace_root.as_os_str().is_empty() || !workspace_root.is_dir() {
+        return None;
+    }
+    if let Some(raw_target) = target_file.map(str::trim).filter(|s| !s.is_empty()) {
+        let abs = resolve_workspace_path(workspace_root, raw_target).ok()?;
+        let rel = relative_to_workspace(workspace_root, &abs)?;
+        let arg = format_verify_path_arg(&rel)?;
+        let ext = abs
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)?;
+        return match ext.as_str() {
+            "rkt" => Some(format!("raco test {arg}")),
+            "py" => Some(format!("python -m py_compile {arg}")),
+            "java" => Some(format!("javac {arg}")),
+            "tex" => Some(format!("pdflatex -interaction=nonstopmode -halt-on-error {arg}")),
+            "typ" => Some(format!("typst compile {arg}")),
+            "c" => Some(format!("gcc -fsyntax-only {arg}")),
+            "cpp" | "cc" | "cxx" => Some(format!("g++ -fsyntax-only {arg}")),
+            "rs" => Some("cargo check".into()),
+            _ => None,
+        };
+    }
+
+    if workspace_root.join("Cargo.toml").is_file() {
+        return Some("cargo check".into());
+    }
+    if workspace_root.join("pom.xml").is_file() {
+        return Some("mvn -q test-compile".into());
+    }
+    if workspace_root.join("build.gradle").is_file()
+        || workspace_root.join("build.gradle.kts").is_file()
+    {
+        return Some("gradle test".into());
+    }
+    if workspace_root.join("pytest.ini").is_file()
+        || workspace_root.join("pyproject.toml").is_file()
+        || workspace_root.join("tests").is_dir()
+    {
+        return Some("pytest".into());
+    }
+
+    let mut top_files: Vec<String> = std::fs::read_dir(workspace_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    top_files.sort();
+
+    if top_files.iter().any(|f| f.to_ascii_lowercase().ends_with(".rkt")) {
+        return Some("raco test .".into());
+    }
+    for (suffix, template) in [
+        (".tex", "pdflatex -interaction=nonstopmode -halt-on-error "),
+        (".typ", "typst compile "),
+        (".py", "python -m py_compile "),
+        (".java", "javac "),
+        (".c", "gcc -fsyntax-only "),
+        (".cpp", "g++ -fsyntax-only "),
+    ] {
+        if let Some(fname) = top_files
+            .iter()
+            .find(|f| f.to_ascii_lowercase().ends_with(suffix))
+        {
+            if let Some(arg) = format_verify_path_arg(fname) {
+                return Some(format!("{template}{arg}"));
+            }
+        }
+    }
+    None
+}
+
 pub async fn execute_tool(
     workspace_root: &Path,
     gate: &NetworkGate,
@@ -616,6 +847,26 @@ pub async fn execute_tool(
     args: &Value,
 ) -> ToolExecutionResult {
     execute_tool_with_policy(workspace_root, gate, brave_key, name, args, false).await
+}
+
+pub fn resolve_verify_workspace_args(workspace_root: &Path, args: &Value) -> anyhow::Result<Value> {
+    let explicit = arg_str(args, &["command", "cmd"])
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("auto")
+                && !s.eq_ignore_ascii_case("default")
+        });
+    if explicit.is_some() {
+        return Ok(args.clone());
+    }
+    let target = arg_str(args, &["target_file", "path", "file"]);
+    match detect_workspace_verify_command(workspace_root, target) {
+        Some(detected) => Ok(json!({ "command": detected })),
+        None => anyhow::bail!(
+            "Could not auto-detect a workspace verifier (pass explicit `command` or `target_file`)."
+        ),
+    }
 }
 
 pub async fn execute_tool_with_policy(
@@ -634,6 +885,12 @@ pub async fn execute_tool_with_policy(
         "search_knowledge" => {
             run_search_knowledge(workspace_root, gate, args, skip_secret_contents).await
         }
+        "vault_query" => vault::execute_vault_query(workspace_root, args).map(|output| ToolExecutionResult {
+            output,
+            diff: None,
+            file_path: None,
+            is_error: false,
+        }),
         "propose_edit" => match prepare_file_change(workspace_root, "edit_file", args) {
             Ok(c) => Ok(ToolExecutionResult {
                 output: format!(
@@ -650,7 +907,11 @@ pub async fn execute_tool_with_policy(
             Ok(change) => apply_file_change(&change),
             Err(e) => Err(e),
         },
-        "run_command" | "verify_workspace" => run_shell_command(workspace_root, args).await,
+        "run_command" => run_shell_command(workspace_root, args).await,
+        "verify_workspace" => match resolve_verify_workspace_args(workspace_root, args) {
+            Ok(resolved) => run_shell_command(workspace_root, &resolved).await,
+            Err(e) => Err(e),
+        },
         "web_search" => run_web_search(gate, brave_key, args).await,
         "fetch_url" => run_fetch_url(gate, args).await,
         other => Err(anyhow::anyhow!("Unknown tool '{other}'")),
@@ -819,7 +1080,9 @@ fn decode_text_resilient(bytes: &[u8]) -> anyhow::Result<String> {
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return Ok(String::from_utf16_lossy(&units)
@@ -828,7 +1091,9 @@ fn decode_text_resilient(bytes: &[u8]) -> anyhow::Result<String> {
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return Ok(String::from_utf16_lossy(&units)
@@ -1045,8 +1310,8 @@ fn run_read_file(workspace_root: &Path, args: &Value) -> anyhow::Result<ToolExec
         out.push(format!("[Resolved '{rel}' -> '{resolved_rel}']"));
     }
     if start <= total && !all_lines.is_empty() {
-        for idx in (start - 1)..clamped_end {
-            out.push(format!("{:>4}: {}", idx + 1, all_lines[idx]));
+        for (offset, line) in all_lines[(start - 1)..clamped_end].iter().enumerate() {
+            out.push(format!("{:>4}: {}", start + offset, line));
         }
     } else {
         out.push("(empty file)".into());
@@ -2704,6 +2969,95 @@ mod upload_tests {
             .await;
             assert!(local_res.output.contains("sk-live-999999"));
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_workspace_verify_command_and_chat_readonly_tools() {
+        let chat_local = tool_specs(AgentMode::Chat, false);
+        for name in [
+            "list_dir",
+            "read_file",
+            "search_files",
+            "extract_pdf_text",
+            "search_knowledge",
+            "vault_query",
+        ] {
+            assert!(
+                chat_local.iter().any(|t| t.name == name),
+                "AgentMode::Chat should expose read-only tool {name}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("cinder_verify_detect_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(detect_workspace_verify_command(&dir, None), None);
+
+        std::fs::write(dir.join("sheet03.rkt"), "#lang racket\n").unwrap();
+        assert_eq!(
+            detect_workspace_verify_command(&dir, Some("sheet03.rkt")).as_deref(),
+            Some("raco test sheet03.rkt")
+        );
+        assert_eq!(
+            detect_workspace_verify_command(&dir, None).as_deref(),
+            Some("raco test .")
+        );
+
+        std::fs::write(dir.join("notes.tex"), "\\documentclass{article}").unwrap();
+        assert_eq!(
+            detect_workspace_verify_command(&dir, Some("notes.tex")).as_deref(),
+            Some("pdflatex -interaction=nonstopmode -halt-on-error notes.tex")
+        );
+
+        std::fs::write(dir.join("Main.java"), "class Main {}").unwrap();
+        assert_eq!(
+            detect_workspace_verify_command(&dir, Some("Main.java")).as_deref(),
+            Some("javac Main.java")
+        );
+
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(
+            detect_workspace_verify_command(&dir, None).as_deref(),
+            Some("cargo check")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_verify_workspace_args_handles_auto_empty_and_explicit() {
+        let dir = std::env::temp_dir().join(format!(
+            "cinder_verify_resolve_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sheet01.rkt"), "#lang racket\n").unwrap();
+
+        for auto_arg in [
+            serde_json::json!({}),
+            serde_json::json!({ "command": "auto" }),
+            serde_json::json!({ "command": " AUTO " }),
+            serde_json::json!({ "cmd": "default" }),
+            serde_json::json!({ "command": "   " }),
+        ] {
+            let resolved = resolve_verify_workspace_args(&dir, &auto_arg).unwrap();
+            assert_eq!(resolved["command"], "raco test .");
+        }
+
+        let targeted = resolve_verify_workspace_args(
+            &dir,
+            &serde_json::json!({ "command": "auto", "target_file": "sheet01.rkt" }),
+        )
+        .unwrap();
+        assert_eq!(targeted["command"], "raco test sheet01.rkt");
+
+        let explicit = resolve_verify_workspace_args(
+            &dir,
+            &serde_json::json!({ "command": "pytest -q" }),
+        )
+        .unwrap();
+        assert_eq!(explicit["command"], "pytest -q");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

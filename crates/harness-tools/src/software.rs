@@ -11,16 +11,111 @@ use tokio::io::AsyncReadExt;
 pub fn runtime_presets() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
         ("racket", "Racket", "racket"),
+        ("raco", "Racket raco", "raco"),
         ("python", "Python 3", "python"),
         ("node", "Node.js", "node"),
         ("cargo", "Rust / Cargo", "cargo"),
+        ("javac", "Java Compiler (javac)", "javac"),
+        ("java", "Java (java)", "java"),
         ("go", "Go", "go"),
         ("gcc", "GCC", "gcc"),
+        ("clang", "Clang", "clang"),
         ("pdflatex", "pdflatex", "pdflatex"),
         ("typst", "Typst", "typst"),
         ("pandoc", "Pandoc", "pandoc"),
         ("ffmpeg", "FFmpeg", "ffmpeg"),
     ]
+}
+
+fn find_preset_in_dirs(exe_name: &str, path_dirs: &[PathBuf], extra_dirs: &[PathBuf]) -> Option<String> {
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![format!("{exe_name}.exe")]
+    } else {
+        vec![exe_name.to_string()]
+    };
+    for dir in path_dirs {
+        for cand in &candidates {
+            if dir.join(cand).is_file() {
+                return Some(exe_name.to_string());
+            }
+        }
+    }
+    for dir in extra_dirs {
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Scans `PATH` and standard OS installation directories for known safe runtime presets.
+pub fn discover_installed_runtimes() -> Vec<AllowedRuntimeEntry> {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        extra_dirs.push(PathBuf::from(r"C:\Program Files\Racket"));
+        extra_dirs.push(PathBuf::from(r"C:\Program Files\MiKTeX\miktex\bin\x64"));
+        extra_dirs.push(PathBuf::from(r"C:\Program Files\Typst"));
+        extra_dirs.push(PathBuf::from(r"C:\Program Files\LLVM\bin"));
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let la = PathBuf::from(local_app);
+            extra_dirs.push(la.join("Programs").join("MiKTeX").join("miktex").join("bin").join("x64"));
+            if let Ok(rd) = std::fs::read_dir(la.join("Programs").join("Python")) {
+                for ent in rd.flatten() {
+                    if ent.path().is_dir() {
+                        extra_dirs.push(ent.path());
+                    }
+                }
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            extra_dirs.push(PathBuf::from(profile).join(".cargo").join("bin"));
+        }
+        for jdk_root in [r"C:\Program Files\Java", r"C:\Program Files\Eclipse Adoptium"] {
+            if let Ok(rd) = std::fs::read_dir(jdk_root) {
+                for ent in rd.flatten() {
+                    let bin = ent.path().join("bin");
+                    if bin.is_dir() {
+                        extra_dirs.push(bin);
+                    }
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(r"C:\texlive") {
+            for ent in rd.flatten() {
+                let bin = ent.path().join("bin").join("windows");
+                if bin.is_dir() {
+                    extra_dirs.push(bin);
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for &(id, label, exe) in runtime_presets() {
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        if let Some(resolved_exe) = find_preset_in_dirs(exe, &path_dirs, &extra_dirs) {
+            if resolve_runtime_executable_path(&resolved_exe).is_ok() {
+                found.push(AllowedRuntimeEntry {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    executable: resolved_exe,
+                    enabled: true,
+                });
+            }
+        }
+    }
+    found
 }
 
 pub fn run_local_software_spec(allowed: &[AllowedRuntimeEntry]) -> Option<ToolSpec> {
@@ -624,6 +719,31 @@ mod tests {
             assert!(!res.is_error, "unexpected error: {}", res.output);
             assert!(res.output.contains("cargo "), "output: {}", res.output);
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_installed_runtimes_deduplicates_and_validates_presets() {
+        let dir = std::env::temp_dir().join(format!("cinder_rt_disc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_exe = if cfg!(windows) { "raco.exe" } else { "raco" };
+        std::fs::write(dir.join(fake_exe), "").unwrap();
+
+        let hit = find_preset_in_dirs("raco", std::slice::from_ref(&dir), &[]);
+        assert_eq!(hit.as_deref(), Some("raco"));
+
+        let discovered = discover_installed_runtimes();
+        let mut seen = std::collections::HashSet::new();
+        for rt in &discovered {
+            assert!(rt.enabled);
+            assert!(seen.insert(rt.id.clone()), "duplicate runtime id: {}", rt.id);
+            assert!(
+                resolve_runtime_executable_path(&rt.executable).is_ok(),
+                "invalid discovered executable: {}",
+                rt.executable
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

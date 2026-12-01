@@ -1368,18 +1368,18 @@ mod tests {
         FitTier, LocalModelEntry, LocalModelSource, ServerManager, VramFitAssessment,
     };
     use harness_net::{NetworkGate, PrivacyMode};
-    use harness_store::{BumboPaths, BumboStore};
+    use harness_store::{CinderPaths, CinderStore};
 
     #[test]
     fn resolve_reachable_model_falls_back_to_local_when_cloud_unconfigured() {
-        let dir = std::env::temp_dir().join(format!("bumbo_orch_test_{}", Uuid::new_v4()));
-        let paths = BumboPaths {
+        let dir = std::env::temp_dir().join(format!("cinder_orch_test_{}", Uuid::new_v4()));
+        let paths = CinderPaths {
             app_data_dir: dir.clone(),
             engines_dir: dir.join("engines"),
             state_file: dir.join("state.json"),
             default_vault_dir: dir.join("models"),
         };
-        let store = BumboStore::init(paths).unwrap();
+        let store = CinderStore::init(paths).unwrap();
         let gate = NetworkGate::new(PrivacyMode::StrictLocal).unwrap();
         let srv = ServerManager::new(dir.join("engines"));
         let locals = vec![LocalModelEntry {
@@ -1424,14 +1424,14 @@ mod tests {
 
     #[test]
     fn resolve_auto_executor_prefers_cloud_in_hybrid_and_local_in_strict_local() {
-        let dir = std::env::temp_dir().join(format!("bumbo_auto_exec_{}", Uuid::new_v4()));
-        let paths = BumboPaths {
+        let dir = std::env::temp_dir().join(format!("cinder_auto_exec_{}", Uuid::new_v4()));
+        let paths = CinderPaths {
             app_data_dir: dir.clone(),
             engines_dir: dir.join("engines"),
             state_file: dir.join("state.json"),
             default_vault_dir: dir.join("models"),
         };
-        let store = BumboStore::init(paths).unwrap();
+        let store = CinderStore::init(paths).unwrap();
         let srv = ServerManager::new(dir.join("engines"));
         let locals = vec![LocalModelEntry {
             id: "local::qwen3.5:9b".into(),
@@ -1498,14 +1498,14 @@ mod tests {
 
     #[test]
     fn resolve_auto_orchestrator_anchors_to_active_cloud_model_and_fallback_chain() {
-        let dir = std::env::temp_dir().join(format!("bumbo_orch_anchor_{}", Uuid::new_v4()));
-        let paths = BumboPaths {
+        let dir = std::env::temp_dir().join(format!("cinder_orch_anchor_{}", Uuid::new_v4()));
+        let paths = CinderPaths {
             app_data_dir: dir.clone(),
             engines_dir: dir.join("engines"),
             state_file: dir.join("state.json"),
             default_vault_dir: dir.join("models"),
         };
-        let store = BumboStore::init(paths).unwrap();
+        let store = CinderStore::init(paths).unwrap();
         let srv = ServerManager::new(dir.join("engines"));
         let gate_hybrid = NetworkGate::new(PrivacyMode::Hybrid).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();

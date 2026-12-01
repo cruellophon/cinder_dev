@@ -47,6 +47,9 @@ const HIGH_RISK_SUBSTRINGS: &[&str] = &[
     "pwsh -c",
     "bash -c",
     "sh -c",
+    "&(",
+    "& (",
+    "$env:",
 ];
 
 const HIGH_RISK_PROGRAMS: &[&str] = &[
@@ -79,7 +82,22 @@ const HIGH_RISK_PROGRAMS: &[&str] = &[
     "killall",
     "ssh",
     "scp",
+    "set-alias",
+    "sal",
+    "new-alias",
+    "gcm",
+    "get-command",
 ];
+
+fn strip_powershell_obfuscation(cmd: &str) -> String {
+    cmd.chars()
+        .filter(|&c| c != '`')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
 
 /// Splits a shell command into lowercase argument tokens, respecting single/double quotes.
 fn tokenize_shell_command(cmd: &str) -> Vec<String> {
@@ -230,6 +248,83 @@ fn is_safe_readonly_git(tokens: &[String]) -> bool {
                 || f.starts_with("-m")
                 || f.starts_with("-c")
         }) && !tokens.iter().skip(2).any(|t| !t.starts_with('-')),
+        _ => false,
+    }
+}
+
+fn is_safe_workspace_verification_command(cmd_raw: &str) -> bool {
+    let trimmed = cmd_raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return true;
+    }
+    if has_shell_metacharacters(trimmed) {
+        return false;
+    }
+    let tokens = tokenize_shell_command(trimmed);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let prog = normalize_program_name(first);
+    if !are_readonly_path_args_confined(&tokens, 1) {
+        return false;
+    }
+
+    match prog {
+        "cargo" => {
+            matches!(
+                tokens.get(1).map(String::as_str),
+                Some("check" | "test" | "clippy")
+            ) && !tokens.iter().skip(2).any(|t| {
+                matches!(t.as_str(), "--config" | "--manifest-path")
+                    || t.starts_with("--config=")
+                    || t.starts_with("--manifest-path=")
+            })
+        }
+        "raco" => matches!(tokens.get(1).map(String::as_str), Some("test" | "make")),
+        "racket" => {
+            let has_eval = tokens.iter().skip(1).any(|t| {
+                matches!(t.as_str(), "-e" | "--eval" | "-c" | "-f")
+                    || t.starts_with("--eval=")
+                    || t.starts_with("-e=")
+            });
+            let has_rkt = tokens.iter().skip(1).any(|t| !t.starts_with('-') && t.ends_with(".rkt"));
+            !has_eval && has_rkt
+        }
+        "pytest" => !tokens.iter().skip(1).any(|t| {
+            matches!(t.as_str(), "-c" | "--rootdir")
+                || t.starts_with("-c=")
+                || t.starts_with("--rootdir=")
+        }),
+        "python" | "python3" => {
+            tokens.get(1).map(String::as_str) == Some("-m")
+                && matches!(
+                    tokens.get(2).map(String::as_str),
+                    Some("py_compile" | "pytest" | "unittest")
+                )
+        }
+        "javac" => tokens.iter().skip(1).any(|t| !t.starts_with('-') && t.ends_with(".java")),
+        "mvn" | "mvnw" => tokens.iter().skip(1).any(|t| {
+            matches!(t.as_str(), "compile" | "test-compile" | "test" | "verify")
+        }),
+        "gradle" | "gradlew" => tokens.iter().skip(1).any(|t| {
+            matches!(t.as_str(), "test" | "check" | "compilejava" | "compiletestjava")
+        }),
+        "pdflatex" | "lualatex" | "xelatex" | "latexmk" => !tokens
+            .iter()
+            .skip(1)
+            .any(|t| t.contains("shell-escape") || t.contains("enable-write18")),
+        "typst" => matches!(tokens.get(1).map(String::as_str), Some("compile" | "check")),
+        "gcc" | "g++" | "clang" | "clang++" => {
+            let has_syntax_only = tokens.iter().skip(1).any(|t| t == "-fsyntax-only");
+            let has_output = tokens
+                .iter()
+                .skip(1)
+                .any(|t| t == "-o" || t.starts_with("-o"));
+            has_syntax_only && !has_output
+        }
         _ => false,
     }
 }
@@ -453,7 +548,6 @@ pub fn is_high_risk_config_write_path(path: &str) -> bool {
         return true;
     }
     if norm.ends_with(".cinder/rules.md")
-        || norm.ends_with(".bumbo/rules.md")
         || norm.split('/').any(|seg| seg == ".agents")
             && norm.contains(".agents/rules/")
     {
@@ -477,11 +571,33 @@ pub fn is_high_risk_config_write_path(path: &str) -> bool {
 pub fn classify_tool_risk(tool_name: &str, args: &Value) -> (RiskTier, String) {
     match tool_name {
         "list_dir" | "read_file" | "search_files" | "extract_pdf_text" | "propose_edit"
-        | "search_knowledge" | "delegate_research" | "delegate_vision" | "submit_plan"
-        | "ask_user" | "web_search" | "fetch_url" | "switch_mode" | "write_artifact" => (
+        | "search_knowledge" | "vault_query" | "memory_manage" | "search_past_sessions"
+        | "delegate_research" | "delegate_vision" | "submit_plan" | "ask_user"
+        | "web_search" | "fetch_url" | "switch_mode" | "write_artifact" => (
             RiskTier::SafeReadOnly,
-            "Read-only / planning operation".into(),
+            "Read-only / planning / reversible memory operation".into(),
         ),
+        "manage_skill" => (
+            RiskTier::HighRiskDestructive,
+            "Creating, updating, or deleting a reusable skill always requires manual user approval"
+                .into(),
+        ),
+        "schedule_task" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            if act == "list" {
+                (RiskTier::SafeReadOnly, "List local scheduled automations".into())
+            } else {
+                (
+                    RiskTier::HighRiskDestructive,
+                    "Creating, pausing, resuming, or deleting a scheduled automation requires manual user approval".into(),
+                )
+            }
+        }
         "write_file" | "edit_file" => {
             for key in PATH_GUARD_KEYS {
                 if let Some(p) = args.get(key).and_then(|v| v.as_str()) {
@@ -513,17 +629,19 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value) -> (RiskTier, String) {
             let cmd_primary = args.get("command").and_then(|v| v.as_str());
             let cmd_alias = args.get("cmd").and_then(|v| v.as_str());
 
-            for raw_opt in [cmd_primary, cmd_alias] {
-                if let Some(raw) = raw_opt {
-                    let cmd = raw.trim().to_ascii_lowercase();
-                    if HIGH_RISK_SUBSTRINGS.iter().any(|p| cmd.contains(p))
-                        || segment_leading_programs(&cmd)
+            for raw in [cmd_primary, cmd_alias].into_iter().flatten() {
+                let cmd = raw.trim().to_ascii_lowercase();
+                let deobf = strip_powershell_obfuscation(raw);
+                for variant in [&cmd, &deobf] {
+                    if HIGH_RISK_SUBSTRINGS.iter().any(|p| variant.contains(p))
+                        || segment_leading_programs(variant)
                             .iter()
                             .any(|prog| HIGH_RISK_PROGRAMS.contains(&prog.as_str()))
                     {
                         return (
                             RiskTier::HighRiskDestructive,
-                            "High-risk or destructive shell command — always requires review".into(),
+                            "High-risk or destructive shell command — always requires review"
+                                .into(),
                         );
                     }
                 }
@@ -531,11 +649,21 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value) -> (RiskTier, String) {
 
             let conflicting_keys = matches!((cmd_primary, cmd_alias), (Some(a), Some(b)) if a.trim() != b.trim());
             let effective = cmd_primary.or(cmd_alias).unwrap_or("");
-            if !conflicting_keys && !effective.trim().is_empty() && is_safe_readonly_command(effective) {
-                return (
-                    RiskTier::SafeReadOnly,
-                    "Safe read-only command".into(),
-                );
+            if !conflicting_keys {
+                if tool_name == "verify_workspace"
+                    && is_safe_workspace_verification_command(effective)
+                {
+                    return (
+                        RiskTier::SafeReadOnly,
+                        "Safe workspace verification check".into(),
+                    );
+                }
+                if !effective.trim().is_empty() && is_safe_readonly_command(effective) {
+                    return (
+                        RiskTier::SafeReadOnly,
+                        "Safe read-only command".into(),
+                    );
+                }
             }
 
             (
@@ -781,6 +909,82 @@ mod tests {
                 tier,
                 RiskTier::HighRiskDestructive,
                 "config guard missed {key}={val}"
+            );
+        }
+
+        let (sched_list, _) = classify_tool_risk(
+            "schedule_task",
+            &serde_json::json!({ "action": "list" }),
+        );
+        assert_eq!(sched_list, RiskTier::SafeReadOnly);
+
+        let (sched_create, _) = classify_tool_risk(
+            "schedule_task",
+            &serde_json::json!({ "action": "create", "title": "Brief" }),
+        );
+        assert_eq!(sched_create, RiskTier::HighRiskDestructive);
+    }
+
+    #[test]
+    fn verify_workspace_allows_safe_academic_verifiers_and_blocks_escapes() {
+        for safe_cmd in [
+            "",
+            "auto",
+            "cargo check",
+            "cargo test",
+            "raco test aufgaben.rkt",
+            "racket sheet03.rkt",
+            "pytest",
+            "python -m py_compile main.py",
+            "javac Main.java",
+            "mvn -q test-compile",
+            "pdflatex -interaction=nonstopmode notes.tex",
+            "typst compile essay.typ",
+            "gcc -fsyntax-only main.c",
+        ] {
+            let (tier, _) =
+                classify_tool_risk("verify_workspace", &serde_json::json!({ "command": safe_cmd }));
+            assert_eq!(tier, RiskTier::SafeReadOnly, "expected safe verifier for {safe_cmd:?}");
+        }
+
+        // auto-detect with target_file only (no command field) -> SafeReadOnly
+        let (auto_target, _) = classify_tool_risk(
+            "verify_workspace",
+            &serde_json::json!({ "target_file": "aufgaben.rkt" }),
+        );
+        assert_eq!(auto_target, RiskTier::SafeReadOnly);
+
+        // Dangerous flags, metacharacters, or path escapes stay WorkspaceMutation / HighRiskDestructive
+        for unsafe_cmd in [
+            "racket -e \"(system 'whoami')\"",
+            "python -c \"import os\"",
+            "pdflatex --shell-escape evil.tex",
+            "gcc -fsyntax-only main.c -o evil.exe",
+            "cargo check && whoami",
+            "javac ../escape.java",
+            "rm -rf ./target",
+        ] {
+            let (tier, _) =
+                classify_tool_risk("verify_workspace", &serde_json::json!({ "command": unsafe_cmd }));
+            assert_ne!(tier, RiskTier::SafeReadOnly, "must not auto-run {unsafe_cmd:?}");
+        }
+    }
+
+    #[test]
+    fn catches_powershell_backtick_and_call_operator_obfuscation() {
+        for obf in [
+            "i`ex \"whoami\"",
+            "Invoke-`Expression $payload",
+            "&(Get-Command rm) ./foo",
+            "sal myrm rm; myrm ./foo",
+            "echo $env:OPENAI_API_KEY",
+        ] {
+            let (tier, _) =
+                classify_tool_risk("run_command", &serde_json::json!({ "command": obf }));
+            assert_eq!(
+                tier,
+                RiskTier::HighRiskDestructive,
+                "expected HighRiskDestructive for obfuscated command: {obf}"
             );
         }
     }

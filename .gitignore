@@ -1,14 +1,14 @@
 # Build outputs & local release binaries (publish binaries via GitHub Releases)
 /target/
 /release/
+/dist/
 *.exe
 *.pdb
 *.dll
 *.so
 *.dylib
 
-# Local Cinder / Bumbo runtime state, caches & API keys
-.bumbo/
+# Local Cinder runtime state, caches & API keys
 .cinder/
 state.json
 knowledge_index.json
@@ -34,3 +34,6 @@ desktop.ini
 .idea/
 *.swp
 *.tmp
+
+# Experimental website (kept local only)
+/website/

@@ -1,6 +1,6 @@
-# Cinder (v0.6.1)
+# Cinder (v0.10.0)
 
-> A local-first, 100% pure-Rust desktop agentic IDE and GGUF model forge powered by a native `eframe` / `egui` GPU frontend (`cinder-gui`) and modular backend crates — zero Electron, zero WebView bloat, and strict network privacy controls.
+> A local-first, 100% pure-Rust desktop agentic IDE, Obsidian-compatible Knowledge Vault, and GGUF model forge powered by a native `eframe` / `egui` GPU frontend (`cinder-gui`) and modular backend crates — zero Electron, zero WebView bloat, and strict network privacy controls.
 
 Repository: <https://github.com/cruellophon/cinder_dev>
 
@@ -8,27 +8,31 @@ Repository: <https://github.com/cruellophon/cinder_dev>
 
 ## Core Capabilities
 
-- **Local-First GGUF Model Forge (`harness-models`):**
-  - Search and inspect Hugging Face GGUF repositories with per-quantization GPU VRAM fit and OOM risk estimation.
-  - Managed local `llama-server` lifecycle with pause/resume chunked downloads, captured stderr crash diagnostics, automatic idle VRAM unloading, and support for Ollama, LM Studio, or any OpenAI-compatible local endpoint.
-- **Strict Local vs. Hybrid Network Gate (`harness-net`):**
-  - **Strict Local Mode:** Physically blocks non-loopback sockets and logs every loopback/external decision in the live Network Audit trail, alongside a **Cloud Secret-File Guard** that escalates sensitive credential/key reads in Hybrid Mode.
-  - **Hybrid Mode:** Enables external cloud APIs (Google Gemini, Anthropic, OpenAI/OpenRouter), live web search, and model/plugin installers when explicitly enabled by the user. Models are strictly prevented from switching network privacy mode.
-- **Multi-Mode Agentic Engine (`harness-core`):**
-  - **`Auto`**, **`Chat`**, **`Plan`**, **`Agent`**, **`Orchestrator`** (dual-model Planner + Executor anchoring `Auto` selection to your active free cloud model and pinning `PlanArtifact` execution), and **`Compare`** (side-by-side model evaluation).
-  - **Sandboxed Standalone Session Scratchpads & One-Click Export:** Standalone chats automatically provision an isolated `<app_data_dir>/scratch/<session_id>` directory so Cinder creates real, saveable files directly—with a chat **Scratchpad** strip (`Save As…`, `Reveal Folder`, `Export to Folder…`) plus **`Save As…`** buttons on every code block.
-  - **Opt-In Allowed CLI Runtimes (`run_local_software`):** Disabled by default with zero silent host scanning or cloud prompt fingerprinting; users can explicitly opt in specific CLI runtimes in **Settings → Allowed CLI Runtimes**, always gated by mandatory approval, direct `argv` invocation (no shell), scrubbed environments (`env_clear`), and OS process-tree timeout kills.
-  - Turn-scoped **Model Consistency & Fallback Policies** (`Ask First`, `Auto-Chain`, `Never`) with an ordered **Fallback Chain**, automatic single transient primary retry, interactive in-chat fallback prompts, and `Fallback: Orig → Actual` badges with one-click retry — never silently overwriting your active Chat model.
-  - Streaming token output (Gemini, Anthropic, OpenAI-compatible SSE) with full local token accounting, live streaming shell command output, inline local tool-call parsing (Gemma, Qwen, DeepSeek), borderless thought traces, and structured summaries.
-- **Multimodal Vision & Sub-Agent Delegation (`harness-core/src/subagent.rs`):**
-  - Paste screenshots directly via `Ctrl+V` (Win32 `CF_DIB` / `CF_DIBV5` + Explorer file lists) or drag-and-drop images, code files, PDFs, and folders anywhere onto the window.
-  - Dedicated **Vision Sub-Agent** (local `--mmproj` or free cloud vision) and **Research Sub-Agent** (respecting your active cloud model and ordered fallback chain while filtering paid models).
-- **Live Zero-Key Web Search & Clickable Chat Links:**
-  - Multi-tier `web_search` in Hybrid Mode combining Brave Search (if configured), the official Wikipedia MediaWiki API, DuckDuckGo HTML Lite, and Instant Answer fallback — failing honestly instead of fabricating URLs.
-  - Interactive Markdown `[label](url)` and bare `https://` links inside Chat, Artifacts, and Markdown previews using scheme-restricted OS launching (`http`, `https`, `mailto`).
-- **Offline Workspace RAG & IDE Workbench (`harness-tools`, `cinder-gui`):**
-  - 100% offline PDF text extraction (`lopdf`) and semantic + BM25 workspace indexing.
-  - Workspace File Explorer with live Git branch/status indicators and file diffs, syntax-highlighted Code Editor + live Markdown preview, integrated shell terminal drawer with persistent `cwd`, cross-session & message search in the sidebar, turn checkpoints with per-file accept/revert and rollback, MCP server integration, custom slash skills, and 5 UI themes.
+- **v0.10.0 Hardened & Fast (`harness-store`, `harness-net`, `harness-tools`, `harness-core`, `cinder-gui`):**
+  - **Per-Session Storage & Snapshot Caching:** Splits chat transcripts into individual atomic `sessions/<id>.json` files with automatic legacy `state.json` migration, pairs with TTL-cached workspace/model snapshot scanning in `backend.rs`, and exports a secret-free **Copy Diagnostics** report in Privacy Settings alongside structured `tracing` logs.
+  - **Shell & Network Hardening:** Fixes `verify_workspace("auto")` resolution across tools and streaming dispatch, adds PowerShell backtick/call-operator/alias obfuscation guards, and makes `NetworkGate` fail closed to `PrivacyMode::StrictLocal` on poisoned locks.
+  - **Structure-Aware Incremental RAG & LLM `/compact`:** Chunks knowledge-base documents by Markdown headings and code boundaries with incremental mtime+size reuse across `.md`, `.rs`, `.py`, `.ts`, `.js`, `.java`, `.rkt`, `.c`/`.cpp`, and `.typ`, and upgrades `/compact` with LLM summarization and structured fallback.
+- **v0.9.0 Autonomous Scholar, Vendor Filters & Rounded Corners (`harness-providers`, `harness-core`, `cinder-gui`):**
+  - Priority-sorted OpenRouter discovery, provider vendor filters (`Google`, `Anthropic`, `OpenAI`, etc.) across Composer / Model Hub / Quotas, autonomous academic workspace workflows, and native Windows 11 DWM rounded window corners.
+
+- **Streamlined 3-Column Dual-Primary Workspace & Unified Settings (`cinder-gui`):**
+  - Clean 3-column layout max: `[Chats | Files]` switcher on the left, Chat or Stage Focus (`Ctrl+Shift+W`) at center, and collapsible coding/knowledge Stage (`Editor | Artifacts | Diffs | Graph`) on the right.
+  - Centered `Ctrl+K` Quick Switcher indexing settings, theme switchers, files, chats, projects, models, `>commands`, and `/skills`; unified searchable 6-card Bento Control Hub (`Ctrl+,`, keys `1–6` & `/`); `?` / `Ctrl+/` keyboard shortcut sheet; and a 3-step first-run onboarding wizard.
+  - Full 4-theme support (`Slate`, `Obsidian`, `Nordic`, `Light`) with perceptual luminance-aware accent foreground contrast.
+- **Agent Loop Control, Checkpoints & Resilience (`harness-core`, `harness-providers`):**
+  - **Mid-Turn Steering:** Queue guidance messages while the agent is streaming and remove/inspect queued chips directly above the composer.
+  - **Per-Hunk Checkpoints & Restore Preview:** Inspect unified diffs by hunk in `Stage → Diffs`, Accept or Revert individual hunks selectively, and review affected files in a confirmation modal before destructive rewind.
+  - **Live Context Budget & Actionable Error Cards:** Composer `% ctx` meter with prompt/tool/file breakdown tooltip, visible `auto_compact` trace events, expanded local tool-call parser with schema-guided retries, and structured error cards with 1-click fixes.
+- **Zero-Lock-In Obsidian Knowledge Vault, 3-Mode Markdown Editor & Barnes-Hut Graph View (`harness-tools/src/vault.rs`, `cinder-gui/src/graph.rs`):**
+  - Incremental mtime+size vault indexing with debounced live watching, `[[wikilinks]]`, `#tags`, YAML frontmatter, aliases, outline, backlinks, **Unlinked Mentions** 1-click `Link` action, Tag Explorer, and Daily Notes (`Ctrl+Shift+D`) with `.cinder/daily-template.md` fallback and `{{year}}/{{month}}/{{weekday}}/{{yesterday}}/{{tomorrow}}` variables.
+  - 3-mode `.md` Editor (`Source | Split | Reading`) with `[[` wikilink autocomplete, clickable `[[wikilinks]]`, `Pin to Chat`, and collapsible Backlinks & Outline inspector drawer.
+  - Native `egui::Painter` Knowledge Graph View (`Ctrl+Shift+G`) scaled to **1,200 nodes** via a **Barnes-Hut quadtree** (`theta = 0.65`), supporting `Full Vault | 1-hop | 2-hop`, folder filter dropdown, `Hide orphans`, `#tag` chips, and hover neighborhood tooltips.
+- **Memory Review Inbox, Cross-Session Citations, Skills & Opt-In Local RAG (`harness-core/src/{memory,recall,skills}.rs`, `harness-tools/src/rag.rs`):**
+  - Bounded `USER.md` (~600 tokens) and workspace `MEMORY.md` (~1000 tokens) under `AppData/memory/` with **Memory Review Inbox enabled by default** (`memory_require_approval: true`): queue, diff, edit, approve, reject, or 1-click Undo memory writes, plus secret/prompt-injection scrubbing and `local_only_memory` cloud-omission toggle.
+  - Offline BM25 cross-session recall (`search_past_sessions`) with clickable `from: <session>` jump chips in chat bubbles, and opt-in loopback local dense embeddings (`llama-server` / Ollama strictly via `NetworkGate`) with SHA-256 content-hash vector caching.
+- **Visual Cron Automations & Local GGUF Forge (`harness-core/src/scheduler.rs`, `harness-models`):**
+  - Visual Cron Builder (`Every N min | Hourly | Daily | Weekdays | Weekly | Custom`), live Next 5 Runs preview, 5 starter templates, exponential retry/backoff (`max_retries`), Global Pause All switch, expandable Automation Inbox run inspector, and optional Windows desktop toasts.
+  - Accurate KV-cache VRAM scaling (`f16`, `q8_0`, `q4_0` across `8k–64k` contexts), per-model launch presets, live `tok/s` & TTFT telemetry, 1-click loopback benchmark, and DPAPI/sealed at-rest credential encryption under `NetworkGate` Strict Local / Hybrid isolation.
 
 ---
 
@@ -36,10 +40,10 @@ Repository: <https://github.com/cruellophon/cinder_dev>
 
 | Crate / Binary | Responsibility |
 | :--- | :--- |
-| [`bins/bumbo-app`](bins/bumbo-app) | Native desktop entry point (`cinder`) and Windows PE icon/resource embedding |
-| [`crates/cinder-gui`](crates/cinder-gui) | Native GPU `eframe` / `egui` frontend (`chat`, `markdown`, `inspector`, `editor`, `explorer`, `forge`, `settings`, `sidebar`, `modals`, `plugins`, `customizations`, `theme`) |
-| [`crates/harness-core`](crates/harness-core) | Multi-step agent loop, Orchestrator Planner/Executor routing, Vision & Research sub-agents, checkpoints, slash skills |
-| [`crates/harness-tools`](crates/harness-tools) | Workspace-sandboxed file/dir tools, diff generator, `lopdf` PDF extractor, offline RAG index, MCP stdio client, `web_search`, safe OS URL opener |
+| [`bins/cinder-app`](bins/cinder-app) | Native desktop entry point (`cinder`) and Windows PE icon/resource embedding |
+| [`crates/cinder-gui`](crates/cinder-gui) | Native GPU `eframe` / `egui` frontend (`chat`, `markdown`, `inspector`, `editor`, `graph`, `explorer`, `forge`, `settings`, `sidebar`, `modals`, `plugins`, `customizations`, `theme`) |
+| [`crates/harness-core`](crates/harness-core) | Multi-step agent loop, Orchestrator routing, bounded `memory`, BM25 `recall`, `scheduler`, SHA-256 `skills`, checkpoints, sub-agents |
+| [`crates/harness-tools`](crates/harness-tools) | Workspace-sandboxed file/dir tools, Obsidian `vault` scanner, graph-boosted `rag`, diff generator, `lopdf` PDF extractor, MCP client, `web_search` |
 | [`crates/harness-providers`](crates/harness-providers) | Provider adapters (Google Gemini, Anthropic, OpenAI-compat, local Ollama/`llama-server`), `<think>` tag extraction, fallback auto-switching |
 | [`crates/harness-models`](crates/harness-models) | Hardware/GPU probe, VRAM fit estimator, Hugging Face GGUF inspector, resumable downloads, `llama-server` process manager |
 | [`crates/harness-store`](crates/harness-store) | Atomic persistent state (`AppSettings`, `Session`, `ToolCallRecord`, quota tracking, drive inspection) |
@@ -88,18 +92,19 @@ cargo build --release --bin cinder
 ```
 
 - **Windows:** Copy standalone executable (`target\release\cinder.exe`) to `release\cinder.exe`.
-- **macOS `.app` bundle:** `bash scripts/bundle-macos-app.sh target/release/cinder dist native 0.6.1`
-- **Linux archive:** `bash scripts/package-linux.sh target/release/cinder dist 0.6.1`
+- **macOS (Prebuilt Releases & Bundle):** Download `cinder-macos-apple-silicon.dmg` (Apple Silicon) or `cinder-macos-intel.dmg` (Intel) — or matching `.zip` bundles — from GitHub Releases and drag `Cinder.app` to `/Applications`. Because release bundles are ad-hoc signed, if macOS Gatekeeper blocks first launch, run `xattr -dr com.apple.quarantine /Applications/Cinder.app` (or right-click → Open). To package from source: `bash scripts/bundle-macos-app.sh target/release/cinder dist native 0.10.0`
+- **Linux archive:** `bash scripts/package-linux.sh target/release/cinder dist 0.10.0`
 
 ### Runtime Flags & Environment Variables
-- `--open-stage` / `--open-settings` / `--open-forge` / `--open-customizations` — open directly into a specific panel
-- `CINDER_DATA_DIR=<PATH>` — override the runtime data directory where Cinder stores `state.json`, plugins, skills, and portable toolchains
+- `--open-stage` / `--open-graph` / `--open-file <rel_path>` / `--open-settings` / `--open-memory` / `--open-automations` / `--open-forge` / `--open-customizations` — open directly into a specific panel or workspace file
+- `--demo-state <hub|chat|stage|empty|long_chat>` & `--theme <slate|obsidian|nordic|light>` — launch in an isolated temporary demo sandbox for deterministic screenshot / UI verification
+- `CINDER_DATA_DIR=<PATH>` — override the runtime data directory where Cinder stores `state.json`, `sessions/`, plugins, skills, and portable toolchains
 
 ---
 
 ## Privacy & API Key Storage
 
-Cinder never stores API keys or runtime chat state inside source repositories. All provider keys (`gemini_api_key`, `anthropic_api_key`, `openrouter_api_key`, `openai_compat_api_key`, `huggingface_token`, `brave_search_api_key`), sessions, and preferences are stored strictly inside your local OS application data directory (`%LOCALAPPDATA%\Project_Bumbo\state.json` on Windows, `~/Library/Application Support/Project_Bumbo/state.json` on macOS, `~/.local/share/Project_Bumbo/state.json` on Linux, or `$CINDER_DATA_DIR`).
+Cinder never stores API keys or runtime chat state inside source repositories. All provider keys (`gemini_api_key`, `anthropic_api_key`, `openrouter_api_key`, `openai_compat_api_key`, `huggingface_token`, `brave_search_api_key`), preferences (`state.json`), and per-session histories (`sessions/<id>.json`) are stored strictly inside your local OS application data directory (`%LOCALAPPDATA%\Cinder\` on Windows, `~/Library/Application Support/Cinder/` on macOS, `~/.local/share/Cinder/` on Linux, or `$CINDER_DATA_DIR`).
 
 See [`SECURITY.md`](SECURITY.md) for details on sandboxing, network gating, and vulnerability reporting, and [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
@@ -111,9 +116,14 @@ See [`SECURITY.md`](SECURITY.md) for details on sandboxing, network gating, and 
 | :--- | :--- | :--- |
 | `Ctrl+B` | `Cmd+B` | Toggle Left Sidebar |
 | `Ctrl+E` | `Cmd+E` | Toggle Workbench Stage |
-| `Ctrl+Shift+E` | `Cmd+Shift+E` | Toggle Workspace File Explorer |
-| `Ctrl+K` | `Cmd+K` | Command Palette |
-| `Ctrl+,` | `Cmd+,` | Settings Control Center |
+| `Ctrl+Shift+W` | `Cmd+Shift+W` | Toggle Dual-Primary Focus (Chat ↔ Stage) |
+| `Ctrl+Shift+E` | `Cmd+Shift+E` | Toggle Workspace Files Tab in Sidebar |
+| `Ctrl+Shift+G` | `Cmd+Shift+G` | Open Knowledge Graph View |
+| `Ctrl+Shift+D` | `Cmd+Shift+D` | Open Today's Daily Note |
+| `Ctrl+Shift+F` | `Cmd+Shift+F` | Search Past Conversations (BM25) |
+| `Ctrl+K` | `Cmd+K` | Command Palette (incl. settings & theme actions) |
+| `Ctrl+,` | `Cmd+,` | Settings Control Hub (`1–6` cards, `/` search) |
+| `?` / `Ctrl+/` | `?` / `Cmd+/` | Keyboard Shortcuts Cheat Sheet |
 | `Ctrl+S` | `Cmd+S` | Save Active Editor File |
 | `Ctrl+V` | `Cmd+V` | Paste Screenshot / Clipboard Image or Files into Chat |
 | `` Ctrl+` `` | `` Cmd+` `` | Toggle Integrated Workspace Terminal |

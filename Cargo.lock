@@ -206,15 +206,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bumbo-app"
-version = "0.6.1"
-dependencies = [
- "anyhow",
- "cinder-gui",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -356,8 +347,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cinder-app"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "cinder-gui",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cinder-gui"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "harness-core"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1192,14 +1192,18 @@ dependencies = [
  "harness-providers",
  "harness-store",
  "harness-tools",
+ "hex",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "harness-models"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1215,6 +1219,7 @@ dependencies = [
  "sha2",
  "tar",
  "tokio",
+ "tracing",
  "url",
  "uuid",
  "walkdir",
@@ -1223,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "harness-net"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1236,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "harness-providers"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1247,12 +1252,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "harness-store"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1268,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "harness-tools"
-version = "0.6.1"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "chrono",

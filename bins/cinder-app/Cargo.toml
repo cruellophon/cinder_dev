@@ -1,5 +1,5 @@
 [package]
-name = "bumbo-app"
+name = "cinder-app"
 version.workspace = true
 edition.workspace = true
 default-run = "cinder"

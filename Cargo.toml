@@ -8,11 +8,11 @@ members = [
     "crates/harness-tools",
     "crates/harness-core",
     "crates/cinder-gui",
-    "bins/bumbo-app",
+    "bins/cinder-app",
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.10.0"
 edition = "2021"
 
 [workspace.dependencies]

@@ -1,17 +1,18 @@
 use crate::app_state::{fmt_bytes, DiffsViewMode, FsTreeNode, GuiState, PromptModal, StageTab};
 use crate::backend::{BackendHandle, FolderPickTarget};
 use crate::icons::{draw_icon, icon_button, Icon};
-use crate::theme::{badge, copy_to_clipboard, ghost_button, input_frame, pane_header, CinderPalette};
-use egui::{Color32, CornerRadius, Frame, Margin};
+use crate::theme::{badge, copy_to_clipboard, ghost_button, input_frame, CinderPalette};
+use egui::{Color32, CornerRadius};
 use harness_tools::{GitFileStatus, GitWorkspaceStatus};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub fn render_explorer_panel(
+pub fn render_embedded_explorer(
     ui: &mut egui::Ui,
     state: &mut GuiState,
     backend: &Arc<BackendHandle>,
     p: &CinderPalette,
+    scroll_h: f32,
 ) {
     let Some(snap) = state.snap.as_ref() else {
         ui.label("Loading workspace...");
@@ -24,13 +25,9 @@ pub fn render_explorer_panel(
         .unwrap_or("Workspace")
         .to_string();
 
-    // Exact 40px aligned pane header (single row)
-    pane_header(ui, p, |ui| {
+    ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if icon_button(ui, p, Icon::Close, false, "Hide Explorer (Ctrl+Shift+E)").clicked() {
-                state.show_explorer = false;
-            }
             if icon_button(ui, p, Icon::Refresh, false, "Refresh Workspace Files").clicked() {
                 backend.refresh_state(false);
             }
@@ -47,6 +44,7 @@ pub fn render_explorer_panel(
                 };
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(egui::RichText::new(&ws_name).strong().color(p.text))
                         .truncate(),
@@ -55,133 +53,172 @@ pub fn render_explorer_panel(
             });
         });
     });
+    ui.add_space(5.0);
 
     let tree_nodes = snap.workspace_tree.clone();
     let git_status = snap.git_status.clone();
+    let vault_note_count = snap.vault.notes.len();
+    let is_obsidian_vault = snap.vault.is_obsidian_vault;
     let filter_q = state.explorer_filter.trim().to_ascii_lowercase();
 
-    Frame::new()
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            input_frame(p, false).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.explorer_filter)
-                        .hint_text("Filter workspace files...")
-                        .desired_width(f32::INFINITY)
-                        .frame(false),
-                );
+    input_frame(p, false).show(ui, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.explorer_filter)
+                .hint_text("Filter workspace files...")
+                .desired_width(f32::INFINITY)
+                .frame(false),
+        );
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ghost_button(
+            ui,
+            p,
+            egui::RichText::new("Daily Note").small().color(p.accent),
+        )
+        .on_hover_text("Open or create today's Daily Note (Ctrl+Shift+D)")
+        .clicked()
+        {
+            backend.open_daily_note();
+        }
+        if ghost_button(
+            ui,
+            p,
+            egui::RichText::new("Graph").small().color(p.accent_hot),
+        )
+        .on_hover_text("Open interactive Knowledge Graph View (Ctrl+Shift+G)")
+        .clicked()
+        {
+            state.open_stage_tab(StageTab::Graph);
+        }
+        if vault_note_count > 0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{vault_note_count} md"))
+                        .small()
+                        .color(p.muted),
+                )
+                .on_hover_text(if is_obsidian_vault {
+                    "Obsidian .obsidian/ vault detected (read-only compatible)"
+                } else {
+                    "Indexed Markdown notes"
+                });
             });
-            if git_status.is_repo {
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let mut branch_lbl = git_status.branch.clone();
-                    if git_status.ahead > 0 {
-                        branch_lbl.push_str(&format!(" ↑{}", git_status.ahead));
-                    }
-                    if git_status.behind > 0 {
-                        branch_lbl.push_str(&format!(" ↓{}", git_status.behind));
-                    }
-                    badge(ui, &branch_lbl, p.accent_hot, p.bg_card);
-                    let dirty_cnt = git_status.file_statuses.len();
-                    if dirty_cnt > 0 {
-                        badge(ui, &format!("{dirty_cnt} changed"), p.amber, p.bg_card);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ghost_button(ui, p, egui::RichText::new("Diff").small()).clicked() {
-                                state.diffs_view_mode = DiffsViewMode::GitHead;
-                                state.git_diff_filter = None;
-                                state.git_diff_loading = true;
-                                state.open_stage_tab(StageTab::Diffs);
-                                backend.load_git_diff(None);
-                            }
-                        });
-                    } else {
-                        badge(ui, "clean", p.green, p.bg_card);
-                    }
-                });
+        }
+    });
+    if git_status.is_repo {
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let mut branch_lbl = git_status.branch.clone();
+            if git_status.ahead > 0 {
+                branch_lbl.push_str(&format!(" ↑{}", git_status.ahead));
             }
-            ui.add_space(6.0);
-
-            egui::ScrollArea::vertical()
-                .id_salt("workspace_explorer_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if !filter_q.is_empty() {
-                        let matching: Vec<_> = tree_nodes
-                            .iter()
-                            .filter(|n| {
-                                !n.is_dir && n.rel_path.to_ascii_lowercase().contains(&filter_q)
-                            })
-                            .take(150)
-                            .collect();
-                        if matching.is_empty() {
-                            ui.label(egui::RichText::new("No matching files.").color(p.muted));
-                        }
-                        for n in matching {
-                            render_leaf_row(
-                                ui,
-                                state,
-                                backend,
-                                p,
-                                &ws_root,
-                                &git_status,
-                                &n.name,
-                                &n.rel_path,
-                                n.size_bytes,
-                                &n.extension,
-                                0,
-                            );
-                        }
-                        return;
+            if git_status.behind > 0 {
+                branch_lbl.push_str(&format!(" ↓{}", git_status.behind));
+            }
+            badge(ui, &branch_lbl, p.accent_hot, p.bg_card);
+            let dirty_cnt = git_status.file_statuses.len();
+            if dirty_cnt > 0 {
+                badge(ui, &format!("{dirty_cnt} changed"), p.amber, p.bg_card);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, p, egui::RichText::new("Diff").small()).clicked() {
+                        state.diffs_view_mode = DiffsViewMode::GitHead;
+                        state.git_diff_filter = None;
+                        state.git_diff_loading = true;
+                        state.open_stage_tab(StageTab::Diffs);
+                        backend.load_git_diff(None);
                     }
-
-                    let roots = FsTreeNode::build_tree(&tree_nodes);
-                    if roots.is_empty() {
-                        ui.label(egui::RichText::new("Workspace folder is empty.").color(p.muted));
-                    }
-                    for node in &roots {
-                        render_tree_node(ui, state, backend, p, &ws_root, &git_status, node, 0);
-                    }
-
-                    // Fill remaining space inside scroll area for background right-click actions
-                    let rem_h = ui.available_height().max(48.0);
-                    let (_, bg_resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), rem_h),
-                        egui::Sense::click(),
-                    );
-                    bg_resp.context_menu(|ui| {
-                        if ui.button("New File...").clicked() {
-                            state.prompt_modal = PromptModal::NewFile {
-                                parent_rel: String::new(),
-                                name: String::new(),
-                            };
-                            ui.close_menu();
-                        }
-                        if ui.button("New Folder...").clicked() {
-                            state.prompt_modal = PromptModal::NewFolder {
-                                parent_rel: String::new(),
-                                name: String::new(),
-                            };
-                            ui.close_menu();
-                        }
-                        if ui.button("Open Another Project Folder...").clicked() {
-                            backend.open_folder_picker(
-                                FolderPickTarget::Workspace,
-                                "Select Project Folder for Cinder",
-                            );
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Refresh Explorer").clicked() {
-                            backend.refresh_state(false);
-                            ui.close_menu();
-                        }
-                        if ui.button("Open Workspace in Explorer").clicked() {
-                            backend.reveal_entry(ws_root.clone());
-                            ui.close_menu();
-                        }
-                    });
                 });
+            } else {
+                badge(ui, "clean", p.green, p.bg_card);
+            }
+        });
+    }
+    ui.add_space(6.0);
+
+    let reserve = if git_status.is_repo { 122.0 } else { 98.0 };
+    let list_h = (scroll_h - reserve).max(80.0);
+    egui::ScrollArea::vertical()
+        .id_salt("workspace_explorer_scroll")
+        .min_scrolled_height(list_h)
+        .max_height(list_h)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if !filter_q.is_empty() {
+                let matching: Vec<_> = tree_nodes
+                    .iter()
+                    .filter(|n| !n.is_dir && n.rel_path.to_ascii_lowercase().contains(&filter_q))
+                    .take(150)
+                    .collect();
+                if matching.is_empty() {
+                    ui.label(egui::RichText::new("No matching files.").color(p.muted));
+                }
+                for n in matching {
+                    render_leaf_row(
+                        ui,
+                        state,
+                        backend,
+                        p,
+                        &ws_root,
+                        &git_status,
+                        &n.name,
+                        &n.rel_path,
+                        n.size_bytes,
+                        &n.extension,
+                        0,
+                    );
+                }
+                return;
+            }
+
+            let roots = FsTreeNode::build_tree(&tree_nodes);
+            if roots.is_empty() {
+                ui.label(egui::RichText::new("Workspace folder is empty.").color(p.muted));
+            }
+            for node in &roots {
+                render_tree_node(ui, state, backend, p, &ws_root, &git_status, node, 0);
+            }
+
+            // Fill remaining space inside scroll area for background right-click actions
+            let rem_h = ui.available_height().max(48.0);
+            let (_, bg_resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), rem_h),
+                egui::Sense::click(),
+            );
+            bg_resp.context_menu(|ui| {
+                if ui.button("New File...").clicked() {
+                    state.prompt_modal = PromptModal::NewFile {
+                        parent_rel: String::new(),
+                        name: String::new(),
+                    };
+                    ui.close_menu();
+                }
+                if ui.button("New Folder...").clicked() {
+                    state.prompt_modal = PromptModal::NewFolder {
+                        parent_rel: String::new(),
+                        name: String::new(),
+                    };
+                    ui.close_menu();
+                }
+                if ui.button("Open Another Project Folder...").clicked() {
+                    backend.open_folder_picker(
+                        FolderPickTarget::Workspace,
+                        "Select Project Folder for Cinder",
+                    );
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Refresh Files").clicked() {
+                    backend.refresh_state(false);
+                    ui.close_menu();
+                }
+                if ui.button("Open Workspace in Explorer").clicked() {
+                    backend.reveal_entry(ws_root.clone());
+                    ui.close_menu();
+                }
+            });
         });
 }
 
@@ -191,7 +228,7 @@ fn render_tree_node(
     state: &mut GuiState,
     backend: &Arc<BackendHandle>,
     p: &CinderPalette,
-    ws_root: &PathBuf,
+    ws_root: &std::path::Path,
     git_status: &GitWorkspaceStatus,
     node: &FsTreeNode,
     depth: usize,
@@ -382,7 +419,7 @@ fn render_leaf_row(
     state: &mut GuiState,
     backend: &Arc<BackendHandle>,
     p: &CinderPalette,
-    ws_root: &PathBuf,
+    ws_root: &std::path::Path,
     git_status: &GitWorkspaceStatus,
     name: &str,
     rel_path: &str,

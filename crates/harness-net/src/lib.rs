@@ -11,19 +11,14 @@ use url::Url;
 use uuid::Uuid;
 
 const MAX_AUDIT_ENTRIES: usize = 500;
-const USER_AGENT: &str = "Cinder/3.1 (Local-First)";
+const USER_AGENT: &str = concat!("Cinder/", env!("CARGO_PKG_VERSION"), " (Local-First)");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
+    #[default]
     StrictLocal,
     Hybrid,
-}
-
-impl Default for PrivacyMode {
-    fn default() -> Self {
-        Self::StrictLocal
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +106,10 @@ fn build_redirect_policy(mode: Arc<RwLock<PrivacyMode>>) -> reqwest::redirect::P
         if attempt.previous().len() >= 8 {
             return attempt.stop();
         }
-        let current_mode = *mode.read().expect("NetworkGate mode lock poisoned");
+        let current_mode = mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or(PrivacyMode::StrictLocal);
         let orig = attempt.previous().first();
         match classify_redirect_target(current_mode, orig, attempt.url()) {
             Ok(()) => attempt.follow(),
@@ -162,11 +160,14 @@ impl NetworkGate {
     }
 
     pub fn mode(&self) -> PrivacyMode {
-        *self.mode.read().expect("NetworkGate mode lock poisoned")
+        self.mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or(PrivacyMode::StrictLocal)
     }
 
     pub fn set_mode(&self, new_mode: PrivacyMode) {
-        let mut guard = self.mode.write().expect("NetworkGate mode lock poisoned");
+        let mut guard = self.mode.write().unwrap_or_else(|e| e.into_inner());
         *guard = new_mode;
     }
 
@@ -295,7 +296,7 @@ impl NetworkGate {
             purpose: purpose.to_string(),
             outcome,
         };
-        let mut guard = self.entries.write().expect("NetworkGate entries lock poisoned");
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_AUDIT_ENTRIES {
             guard.pop_front();
         }
@@ -303,7 +304,7 @@ impl NetworkGate {
     }
 
     pub fn audit_summary(&self) -> AuditSummary {
-        let guard = self.entries.read().expect("NetworkGate entries lock poisoned");
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let entries: Vec<AuditEntry> = guard.iter().rev().cloned().collect();
         AuditSummary {
             privacy_mode: self.mode(),
@@ -315,7 +316,7 @@ impl NetworkGate {
     }
 
     pub fn clear_audit(&self) {
-        let mut guard = self.entries.write().expect("NetworkGate entries lock poisoned");
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         self.loopback_allowed.store(0, Ordering::Relaxed);
         self.external_allowed.store(0, Ordering::Relaxed);
@@ -436,5 +437,20 @@ mod tests {
         );
         assert!(allowed.is_ok());
         assert_eq!(hybrid_gate.audit_summary().external_requests_allowed, 1);
+    }
+
+    #[test]
+    fn user_agent_tracks_pkg_version_and_poisoned_mode_fails_closed() {
+        assert!(
+            USER_AGENT.contains(env!("CARGO_PKG_VERSION")),
+            "USER_AGENT={USER_AGENT}"
+        );
+        let gate = NetworkGate::new(PrivacyMode::Hybrid).unwrap();
+        let mode_arc = Arc::clone(&gate.mode);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mode_arc.write().unwrap();
+            panic!("simulated panic while holding lock");
+        }));
+        assert_eq!(gate.mode(), PrivacyMode::StrictLocal);
     }
 }

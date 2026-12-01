@@ -1,10 +1,10 @@
-use crate::app_state::GuiState;
+use crate::app_state::{GuiState, MarkdownViewMode, StageTab};
 use crate::backend::BackendHandle;
 use crate::icons::Icon;
 use crate::markdown::{highlight_code_job, render_markdown};
 use crate::theme::{
-    copy_to_clipboard, empty_state_block, ghost_button, input_frame, primary_button,
-    secondary_button, CinderPalette,
+    badge, copy_to_clipboard, empty_state_block, ghost_button, input_frame, primary_button,
+    secondary_button, segmented_control, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use std::sync::Arc;
@@ -99,16 +99,32 @@ pub fn render_editor_view(
                 let abs_path = state.editor_tabs[idx].abs_path.clone();
                 let kind = state.editor_tabs[idx].kind.clone();
                 let is_dirty = state.editor_tabs[idx].is_dirty();
-                let preview_mode = state.editor_tabs[idx].preview_mode;
+                let mut md_mode = state.editor_tabs[idx].md_mode;
                 let is_markdown = {
                     let lower = rel_path.to_ascii_lowercase();
                     lower.ends_with(".md") || lower.ends_with(".markdown")
                 };
 
+                let vault_note_meta = if is_markdown {
+                    state
+                        .snap
+                        .as_ref()
+                        .and_then(|s| s.vault.notes.iter().find(|n| n.rel_path == rel_path))
+                        .cloned()
+                } else {
+                    None
+                };
+                let backlink_cnt = vault_note_meta
+                    .as_ref()
+                    .map(|n| n.backlinks.len())
+                    .unwrap_or(0);
+
                 // Toolbar
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                     ui.label(egui::RichText::new(&rel_path).monospace().color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         if kind == "text" {
                             let save_clicked = if is_dirty {
                                 primary_button(ui, p, "Save (Ctrl+S)").clicked()
@@ -121,9 +137,35 @@ pub fn render_editor_view(
                                 backend.save_workspace_file(rel_path.clone(), txt);
                             }
                             if is_markdown {
-                                let toggle_lbl = if preview_mode { "Edit" } else { "Preview" };
-                                if secondary_button(ui, p, toggle_lbl).clicked() {
-                                    state.editor_tabs[idx].preview_mode = !preview_mode;
+                                if let Some(next_mode) = segmented_control(
+                                    ui,
+                                    p,
+                                    "md_mode_ctrl",
+                                    md_mode,
+                                    &[
+                                        (MarkdownViewMode::Source, "Source"),
+                                        (MarkdownViewMode::SplitLive, "Split"),
+                                        (MarkdownViewMode::Reading, "Reading"),
+                                    ],
+                                ) {
+                                    md_mode = next_mode;
+                                    state.editor_tabs[idx].md_mode = next_mode;
+                                }
+                                let bl_lbl = if backlink_cnt > 0 {
+                                    format!("Links ({backlink_cnt})")
+                                } else {
+                                    "Outline".into()
+                                };
+                                let bl_clicked = if state.show_md_inspector {
+                                    primary_button(ui, p, &bl_lbl).clicked()
+                                } else {
+                                    secondary_button(ui, p, &bl_lbl).clicked()
+                                };
+                                if bl_clicked {
+                                    state.show_md_inspector = !state.show_md_inspector;
+                                }
+                                if secondary_button(ui, p, "Graph").clicked() {
+                                    state.open_stage_tab(StageTab::Graph);
                                 }
                             }
                             if secondary_button(ui, p, "Find (Ctrl+F)").clicked() {
@@ -135,11 +177,16 @@ pub fn render_editor_view(
                         if secondary_button(ui, p, "Reveal").clicked() {
                             backend.reveal_entry(abs_path.clone());
                         }
-                        if secondary_button(ui, p, "Attach to Chat").clicked() {
-                            if !state.attached_files.iter().any(|f| f == &rel_path) {
-                                state.attached_files.push(rel_path.clone());
-                                state.set_toast(format!("Attached {rel_path} to chat"), false);
-                            }
+                        let pin_lbl = if is_markdown {
+                            "Pin to Chat"
+                        } else {
+                            "Attach to Chat"
+                        };
+                        if secondary_button(ui, p, pin_lbl).clicked()
+                            && !state.attached_files.iter().any(|f| f == &rel_path)
+                        {
+                            state.attached_files.push(rel_path.clone());
+                            state.set_toast(format!("Pinned {rel_path} to chat context"), false);
                         }
                     });
                 });
@@ -235,13 +282,87 @@ pub fn render_editor_view(
                                     .size(12.5),
                             );
                         });
-                } else if kind == "text" && preview_mode && is_markdown {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("ed_md_prev", &rel_path))
-                        .show(ui, |ui| {
-                            let txt = state.editor_tabs[idx].content.clone();
-                            render_markdown(ui, p, &txt, true, None);
-                        });
+                } else if kind == "text" && is_markdown {
+                    let inspector_h = if state.show_md_inspector { 205.0 } else { 0.0 };
+                    let main_md_h = (ui.available_height() - inspector_h - 6.0).max(120.0);
+                    let vault_notes = state
+                        .snap
+                        .as_ref()
+                        .map(|s| s.vault.notes.clone())
+                        .unwrap_or_default();
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), main_md_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            let effective_mode = if md_mode == MarkdownViewMode::SplitLive
+                                && ui.available_width() < 540.0
+                            {
+                                MarkdownViewMode::Source
+                            } else {
+                                md_mode
+                            };
+
+                            match effective_mode {
+                                MarkdownViewMode::Reading => {
+                                    render_markdown_reading_pane(
+                                        ui,
+                                        state,
+                                        idx,
+                                        &rel_path,
+                                        p,
+                                    );
+                                }
+                                MarkdownViewMode::Source => {
+                                    render_markdown_source_pane(
+                                        ctx,
+                                        ui,
+                                        state,
+                                        backend,
+                                        idx,
+                                        &rel_path,
+                                        &abs_path,
+                                        &vault_notes,
+                                        p,
+                                    );
+                                }
+                                MarkdownViewMode::SplitLive => {
+                                    ui.columns(2, |cols| {
+                                        render_markdown_source_pane(
+                                            ctx,
+                                            &mut cols[0],
+                                            state,
+                                            backend,
+                                            idx,
+                                            &rel_path,
+                                            &abs_path,
+                                            &vault_notes,
+                                            p,
+                                        );
+                                        render_markdown_reading_pane(
+                                            &mut cols[1],
+                                            state,
+                                            idx,
+                                            &rel_path,
+                                            p,
+                                        );
+                                    });
+                                }
+                            }
+                        },
+                    );
+
+                    if state.show_md_inspector {
+                        ui.separator();
+                        render_md_inspector_drawer(
+                            ui,
+                            state,
+                            backend,
+                            idx,
+                            vault_note_meta.as_ref(),
+                            p,
+                        );
+                    }
                 } else if kind == "text" {
                     let ext = rel_path
                         .rsplit('.')
@@ -325,14 +446,14 @@ pub fn render_editor_view(
                     p,
                     Icon::FileCode,
                     "No file open",
-                    "Select a file in Workspace Explorer (Ctrl+Shift+E) or drag and drop files anywhere.",
-                    if state.show_explorer {
+                    "Select a file in the Files sidebar (Ctrl+Shift+E) or drag and drop files anywhere.",
+                    if state.show_sidebar && state.sidebar_tab == crate::app_state::SidebarTab::Files {
                         None
                     } else {
-                        Some("Open File Explorer")
+                        Some("Show Files")
                     },
                 )
-                .then(|| state.show_explorer = true);
+                .then(|| state.open_files_sidebar());
             }
         },
     );
@@ -472,4 +593,449 @@ fn render_terminal_drawer(
                     );
                 });
         });
+}
+
+fn render_markdown_reading_pane(
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    idx: usize,
+    rel_path: &str,
+    p: &CinderPalette,
+) {
+    let txt = state.editor_tabs[idx].content.clone();
+    let fm = harness_tools::vault::parse_frontmatter_and_body(&txt);
+    egui::ScrollArea::vertical()
+        .id_salt(("ed_md_prev", rel_path))
+        .show(ui, |ui| {
+            if !fm.properties.is_empty() || !fm.tags.is_empty() {
+                Frame::new()
+                    .fill(p.bg_elev)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            for tag in &fm.tags {
+                                if ghost_button(
+                                    ui,
+                                    p,
+                                    egui::RichText::new(format!("#{tag}"))
+                                        .small()
+                                        .color(p.accent),
+                                )
+                                .on_hover_text("Filter Knowledge Graph by tag")
+                                .clicked()
+                                {
+                                    state.graph_state.selected_tag = Some(tag.clone());
+                                    state.graph_state.scope_hops = 0;
+                                    state.open_stage_tab(StageTab::Graph);
+                                }
+                            }
+                            for (k, v) in &fm.properties {
+                                let kl = k.to_ascii_lowercase();
+                                if kl == "tags" || kl == "tag" {
+                                    continue;
+                                }
+                                badge(ui, &format!("{k}: {v}"), p.muted, p.bg_card);
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+            }
+            render_markdown(ui, p, &txt, true, None);
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_source_pane(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    backend: &Arc<BackendHandle>,
+    idx: usize,
+    rel_path: &str,
+    abs_path: &std::path::Path,
+    vault_notes: &[harness_tools::vault::VaultNote],
+    p: &CinderPalette,
+) {
+    let ed_id = egui::Id::new(("ed_md_source", rel_path));
+    let cursor_char_idx = egui::TextEdit::load_state(ctx, ed_id)
+        .and_then(|st| st.cursor.char_range().map(|r| r.primary.index));
+
+    if let Some((start_b, end_b, q)) =
+        detect_active_wikilink_prefix(&state.editor_tabs[idx].content, cursor_char_idx)
+    {
+        let mut matches: Vec<&harness_tools::vault::VaultNote> = vault_notes
+            .iter()
+            .filter(|n| n.rel_path != rel_path)
+            .filter(|n| {
+                q.is_empty()
+                    || n.stem.to_ascii_lowercase().contains(&q)
+                    || n.title.to_ascii_lowercase().contains(&q)
+                    || n.aliases.iter().any(|a| a.to_ascii_lowercase().contains(&q))
+            })
+            .take(6)
+            .collect();
+        matches.sort_by_key(|n| !n.stem.to_ascii_lowercase().starts_with(&q));
+
+        if !matches.is_empty() {
+            Frame::new()
+                .fill(p.bg_elev)
+                .stroke(Stroke::new(1.0_f32, p.accent))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Link note:")
+                                .small()
+                                .strong()
+                                .color(p.accent),
+                        );
+                        for note in matches {
+                            let target_name = note.stem.clone();
+                            if secondary_button(ui, p, &format!("[[{target_name}]]")).clicked() {
+                                let replacement = format!("[[{target_name}]]");
+                                state.editor_tabs[idx]
+                                    .content
+                                    .replace_range(start_b..end_b, &replacement);
+                                ctx.memory_mut(|m| m.request_focus(ed_id));
+                            }
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    let line_count = state.editor_tabs[idx].content.lines().count().max(1);
+    let gutter: String = (1..=line_count)
+        .map(|n| format!("{n:>4}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    egui::ScrollArea::both()
+        .id_salt(("ed_md_code_scroll", rel_path))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.label(egui::RichText::new(gutter).monospace().color(p.muted));
+                let mut layouter = |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                    let mut j = highlight_code_job(string, "md", p);
+                    j.wrap.max_width = wrap_width;
+                    ui.fonts(|f| f.layout_job(j))
+                };
+                let ed_resp = ui.add(
+                    egui::TextEdit::multiline(&mut state.editor_tabs[idx].content)
+                        .id(ed_id)
+                        .font(egui::TextStyle::Monospace)
+                        .layouter(&mut layouter)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .frame(false),
+                );
+                ed_resp.context_menu(|ui| {
+                    if ui.button("Copy File Contents").clicked() {
+                        copy_to_clipboard(ctx, &state.editor_tabs[idx].content);
+                        ui.close_menu();
+                    }
+                    if ui.button("Save File (Ctrl+S)").clicked() {
+                        let txt = state.editor_tabs[idx].content.clone();
+                        state.editor_tabs[idx].saved_content = txt.clone();
+                        backend.save_workspace_file(rel_path.to_string(), txt);
+                        ui.close_menu();
+                    }
+                    if ui.button("Pin to Chat").clicked() {
+                        if !state.attached_files.iter().any(|f| f == rel_path) {
+                            state.attached_files.push(rel_path.to_string());
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Reveal in Explorer").clicked() {
+                        backend.reveal_entry(abs_path.to_path_buf());
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
+}
+
+fn render_md_inspector_drawer(
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    backend: &Arc<BackendHandle>,
+    idx: usize,
+    note_meta: Option<&harness_tools::vault::VaultNote>,
+    p: &CinderPalette,
+) {
+    let txt = &state.editor_tabs[idx].content;
+    let fm = harness_tools::vault::parse_frontmatter_and_body(txt);
+    let mut live_headings: Vec<(u8, String)> = Vec::new();
+    for line in fm.body.lines() {
+        let trimmed = line.trim();
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=4).contains(&hashes) && trimmed.get(hashes..).is_some_and(|r| r.starts_with(' ')) {
+            let h = trimmed[hashes..].trim();
+            if !h.is_empty() {
+                live_headings.push((hashes as u8, h.to_string()));
+            }
+        }
+    }
+
+    Frame::new()
+        .fill(p.bg_elev)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.columns(3, |cols| {
+                // Outline column
+                cols[0].label(egui::RichText::new("Outline").small().strong().color(p.text));
+                egui::ScrollArea::vertical()
+                    .id_salt("md_insp_outline")
+                    .max_height(125.0)
+                    .show(&mut cols[0], |ui| {
+                        if live_headings.is_empty() {
+                            ui.label(egui::RichText::new("No headings yet").small().color(p.muted));
+                        } else {
+                            for (lvl, h) in live_headings.iter().take(24) {
+                                let indent = ((*lvl as usize).saturating_sub(1)) * 8;
+                                ui.horizontal(|ui| {
+                                    ui.add_space(indent as f32);
+                                    ui.label(
+                                        egui::RichText::new(h)
+                                            .small()
+                                            .color(if *lvl <= 2 { p.text } else { p.muted }),
+                                    );
+                                });
+                            }
+                        }
+                    });
+
+                // Backlinks column
+                let bl_cnt = note_meta.map(|n| n.backlinks.len()).unwrap_or(0);
+                cols[1].label(
+                    egui::RichText::new(format!("Backlinks ({bl_cnt})"))
+                        .small()
+                        .strong()
+                        .color(p.text),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("md_insp_backlinks")
+                    .max_height(125.0)
+                    .show(&mut cols[1], |ui| {
+                        let Some(meta) = note_meta else {
+                            ui.label(
+                                egui::RichText::new("Save note to index backlinks")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                            return;
+                        };
+                        if meta.backlinks.is_empty() {
+                            ui.label(egui::RichText::new("No incoming links").small().color(p.muted));
+                        } else {
+                            for bl in &meta.backlinks {
+                                if ghost_button(
+                                    ui,
+                                    p,
+                                    egui::RichText::new(format!(
+                                        "{} (L{})",
+                                        bl.source_title, bl.line
+                                    ))
+                                    .small()
+                                    .color(p.accent),
+                                )
+                                .on_hover_text(format!("{}: {}", bl.source_rel_path, bl.context_line))
+                                .clicked()
+                                {
+                                    backend.load_workspace_file(bl.source_rel_path.clone());
+                                }
+                            }
+                        }
+                    });
+
+                // Outgoing links column
+                let out_cnt = note_meta.map(|n| n.outgoing_links.len()).unwrap_or(0);
+                cols[2].label(
+                    egui::RichText::new(format!("Outgoing ({out_cnt})"))
+                        .small()
+                        .strong()
+                        .color(p.text),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("md_insp_outgoing")
+                    .max_height(125.0)
+                    .show(&mut cols[2], |ui| {
+                        let Some(meta) = note_meta else {
+                            ui.label(
+                                egui::RichText::new("Save note to index links")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                            return;
+                        };
+                        if meta.outgoing_links.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Use [[Note]] to link")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                        } else {
+                            for link in &meta.outgoing_links {
+                                if let Some(ref resolved) = link.resolved_rel_path {
+                                    if ghost_button(
+                                        ui,
+                                        p,
+                                        egui::RichText::new(format!("[[{}]]", link.target_note))
+                                            .small()
+                                            .color(p.green),
+                                    )
+                                    .on_hover_text(format!("Open {resolved}"))
+                                    .clicked()
+                                    {
+                                        backend.load_workspace_file(resolved.clone());
+                                    }
+                                } else if ghost_button(
+                                    ui,
+                                    p,
+                                    egui::RichText::new(format!("+ [[{}]]", link.target_note))
+                                        .small()
+                                        .color(p.amber),
+                                )
+                                .on_hover_text("Create missing note")
+                                .clicked()
+                                {
+                                    state.navigate_to_wikilink(backend, &link.target_note);
+                                }
+                            }
+                        }
+                    });
+            });
+
+            // Vault Tag Explorer & Unlinked Mentions strip
+            if let Some(vault) = state.snap.as_ref().map(|s| s.vault.clone()) {
+                if !vault.tag_counts.is_empty() || note_meta.is_some() {
+                    ui.separator();
+                }
+                if !vault.tag_counts.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                        ui.label(egui::RichText::new("Tags:").small().strong().color(p.muted));
+                        for (tag, count) in vault.tag_counts.iter().take(8) {
+                            if ghost_button(
+                                ui,
+                                p,
+                                egui::RichText::new(format!("#{tag} ({count})"))
+                                    .small()
+                                    .color(p.accent),
+                            )
+                            .on_hover_text("Open Graph filtered to this #tag")
+                            .clicked()
+                            {
+                                state.graph_state.selected_tag = Some(tag.clone());
+                                state.graph_state.scope_hops = 0;
+                                state.open_stage_tab(StageTab::Graph);
+                            }
+                        }
+                    });
+                }
+                if let Some(meta) = note_meta {
+                    let vault_sig = vault.notes.len().wrapping_mul(131)
+                        ^ vault
+                            .notes
+                            .iter()
+                            .map(|n| (n.modified_unix_secs as usize) ^ (n.size_bytes as usize))
+                            .fold(0usize, |a, b| a.wrapping_add(b));
+                    let cache_key = (meta.rel_path.clone(), vault_sig);
+                    if state.unlinked_mentions_key != cache_key {
+                        state.unlinked_mentions_key = cache_key;
+                        state.unlinked_mentions_cached =
+                            vault.find_unlinked_mentions(&meta.rel_path, 6);
+                    }
+                    if !state.unlinked_mentions_cached.is_empty() {
+                        let mentions = state.unlinked_mentions_cached.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Unlinked mentions ({}):",
+                                    mentions.len()
+                                ))
+                                .small()
+                                .strong()
+                                .color(p.amber),
+                            );
+                            for m in mentions {
+                                if ghost_button(
+                                    ui,
+                                    p,
+                                    egui::RichText::new(format!(
+                                        "{}:L{} \"{}\"",
+                                        m.source_title, m.line, m.matched_text
+                                    ))
+                                    .small()
+                                    .color(p.text),
+                                )
+                                .on_hover_text(m.context_line.clone())
+                                .clicked()
+                                {
+                                    backend.load_workspace_file(m.source_rel_path.clone());
+                                }
+                                if secondary_button(ui, p, "Link")
+                                    .on_hover_text(format!(
+                                        "Wrap mention as [[{}]] in {}",
+                                        meta.stem, m.source_rel_path
+                                    ))
+                                    .clicked()
+                                {
+                                    backend.link_unlinked_mention(
+                                        m.source_rel_path.clone(),
+                                        m.line,
+                                        m.matched_text.clone(),
+                                        meta.stem.clone(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+}
+
+pub fn detect_active_wikilink_prefix(
+    content: &str,
+    cursor_char_idx: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    let ci = cursor_char_idx?;
+    let end_byte = content
+        .char_indices()
+        .nth(ci)
+        .map(|(b, _)| b)
+        .unwrap_or(content.len());
+    let prefix = &content[..end_byte];
+    let open = prefix.rfind("[[")?;
+    let after = &prefix[open + 2..];
+    if after.contains("]]") || after.contains('\n') || after.contains('\r') || after.contains('|') {
+        return None;
+    }
+    Some((open, end_byte, after.trim().to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_open_wikilink_prefix_at_cursor() {
+        let txt = "Review [[Arch";
+        let hit = detect_active_wikilink_prefix(txt, Some(txt.chars().count())).unwrap();
+        assert_eq!(hit.2, "arch");
+        assert_eq!(&txt[hit.0..hit.1], "[[Arch");
+
+        let closed = "Review [[Arch]] next";
+        assert!(detect_active_wikilink_prefix(closed, Some(closed.chars().count())).is_none());
+    }
 }

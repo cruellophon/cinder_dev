@@ -1,16 +1,22 @@
 use chrono::Utc;
 use harness_core::{
-    accept_checkpoint_file, answer_pending_question, compact_session_context,
-    delete_session_artifact, handle_plan_review_action, list_skills_with_global,
-    list_workspace_instruction_files, load_workspace_rules, resolve_pending_approval,
-    resolve_pending_fallback, revert_checkpoint_file, rewind_session_to_message,
-    rollback_entire_checkpoint, run_turn, save_custom_skill, save_workspace_rules,
-    upsert_session_artifact, HarnessContext,
+    accept_checkpoint_file, accept_checkpoint_hunk, answer_pending_question,
+    approve_memory_proposal, clear_automation_runs, compact_session_context, compute_next_run,
+    delete_custom_skill_with_ledger, delete_scheduled_job, delete_session_artifact,
+    execute_scheduled_job, handle_plan_review_action, list_skills_with_global,
+    list_workspace_instruction_files, load_automation_runs, load_memory_snapshot,
+    load_scheduled_jobs, load_skill_ledger, load_workspace_rules, mark_all_runs_read,
+    mark_run_read, reject_memory_proposal, resolve_pending_approval, resolve_pending_fallback,
+    revert_checkpoint_file, revert_checkpoint_hunk, rewind_session_to_message,
+    rollback_entire_checkpoint, rollback_skill_revision, save_custom_skill_with_ledger,
+    save_memory_direct, save_workspace_rules, toggle_scheduled_job, undo_memory_revision,
+    upsert_scheduled_job, upsert_session_artifact, AutomationRunRecord, DeliveryTarget,
+    HarnessContext, JobMode, MemoryScope, MemorySnapshot, ScheduledJob, SkillLedger,
 };
 use harness_models::{
-    inspect_hf_repo, probe_hardware, scan_local_models, search_hf_gguf, DownloadJob,
-    DownloadManager, EngineStatus, HardwareReport, HfModelSummary, HfRepoDetails, LocalModelEntry,
-    ServerManager, ServerStatus,
+    assess_vram_fit_with_kv, inspect_hf_repo, probe_hardware, scan_local_models_with_kv,
+    search_hf_gguf, DownloadJob, DownloadManager, EngineStatus, HardwareReport, HfModelSummary,
+    HfRepoDetails, KvCacheQuant, LocalModelEntry, ServerManager, ServerStatus,
 };
 use harness_net::{AuditSummary, NetworkGate, PrivacyMode};
 use harness_providers::{
@@ -18,23 +24,25 @@ use harness_providers::{
     ProviderVerifyStatus,
 };
 use harness_store::{
-    compute_catalog_and_quotas, provider_key_name, AgentMode, AppSettings, BumboPaths, BumboStore,
-    ChatMessage, McpServerEntry, MediaAttachment, ModelCatalogEntry, ModelQuotaLimit,
-    ModelQuotaSnapshot, OrchestratorConfig, ProviderKind, QuotaTier, Session, SkillDefinition,
-    UiCustomization, WorkspaceEntry,
+    compute_catalog_and_quotas, provider_key_name, AgentMode, AppSettings, CinderPaths, CinderStore,
+    ChatMessage, LocalModelPreset, McpServerEntry, MediaAttachment, ModelCatalogEntry,
+    ModelQuotaLimit, ModelQuotaSnapshot, OrchestratorConfig, ProviderKind, QuotaTier, Session,
+    SkillDefinition, UiCustomization, WorkspaceEntry,
 };
 use harness_tools::{
-    build_workspace_index, create_workspace_dir, create_workspace_file, delete_workspace_entry,
-    evict_mcp_server_session, export_antigravity_mcp_json, inspect_git_diff_head,
-    inspect_git_status, inspect_project_dependencies, install_curated_plugin,
-    install_custom_project_dependency, install_project_dependency, is_dependency_allowlisted,
-    list_plugin_catalog_with_status, list_workspace_tree, pick_files, pick_folder, pick_save_file,
-    probe_mcp_server, probe_toolchains, rename_workspace_entry, resolve_workspace_path,
-    reveal_in_file_manager, search_workspace_knowledge, sync_from_antigravity,
-    uninstall_curated_plugin, uninstall_project_dependency, validate_custom_package_name,
+    build_workspace_index_with_config, create_workspace_dir, create_workspace_file,
+    delete_workspace_entry, evict_mcp_server_session, export_antigravity_mcp_json,
+    inspect_git_diff_head, inspect_git_status, inspect_project_dependencies,
+    install_curated_plugin, install_custom_project_dependency, install_project_dependency,
+    is_dependency_allowlisted, list_plugin_catalog_with_status, list_workspace_tree, pick_files,
+    pick_folder, pick_save_file, probe_mcp_server, probe_toolchains, rename_workspace_entry,
+    resolve_workspace_path, reveal_in_file_manager, search_workspace_knowledge,
+    sync_from_antigravity, uninstall_curated_plugin, uninstall_project_dependency,
+    validate_custom_package_name,
+    vault::{create_or_load_daily_note, link_unlinked_mention_in_file, VaultIndex},
     AntigravitySyncReport, GitDiffEntry, GitWorkspaceStatus, IndexStats, InstallJobManager,
     InstallJobRecord, KnowledgeSearchHit, McpProbeResult, PluginCatalogView,
-    ProjectDependenciesOverview, ToolchainStatus, WorkspaceFileNode,
+    ProjectDependenciesOverview, RagEmbedConfig, ToolchainStatus, WorkspaceFileNode,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -78,10 +86,13 @@ pub struct UiSnapshot {
     pub active_session: Option<Session>,
     pub workspace_tree: Vec<WorkspaceFileNode>,
     pub scratch_files: Vec<WorkspaceFileNode>,
+    pub vault: VaultIndex,
     pub git_status: GitWorkspaceStatus,
     pub workspace_rules: String,
     pub workspace_instruction_files: Vec<String>,
     pub skills: Vec<SkillDefinition>,
+    pub skill_ledger: SkillLedger,
+    pub memory: MemorySnapshot,
     pub hardware: HardwareReport,
     pub local_models: Vec<LocalModelEntry>,
     pub cloud_catalog: Vec<ModelCatalogEntry>,
@@ -97,6 +108,9 @@ pub struct UiSnapshot {
     pub plugins_catalog: Vec<PluginCatalogView>,
     pub project_deps: ProjectDependenciesOverview,
     pub install_jobs: Vec<InstallJobRecord>,
+    pub scheduled_jobs: Vec<ScheduledJob>,
+    pub automation_runs: Vec<AutomationRunRecord>,
+    pub unread_inbox_count: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -162,26 +176,53 @@ pub enum BackendEvent {
     },
 }
 
+type CachedLocalModelsEntry = (
+    String,
+    u64,
+    u32,
+    String,
+    std::time::Instant,
+    Vec<LocalModelEntry>,
+);
+
+type CachedWorkspaceScanEntry = (
+    String,
+    std::time::Instant,
+    Vec<WorkspaceFileNode>,
+    GitWorkspaceStatus,
+    ProjectDependenciesOverview,
+);
+
 pub struct BackendHandle {
     rt: Runtime,
     gate: Arc<NetworkGate>,
-    store: Arc<BumboStore>,
+    store: Arc<CinderStore>,
     server_mgr: Arc<ServerManager>,
     download_mgr: Arc<DownloadManager>,
     install_jobs: InstallJobManager,
     cached_hardware: tokio::sync::RwLock<Option<HardwareReport>>,
     cached_toolchains: tokio::sync::RwLock<Option<Vec<ToolchainStatus>>>,
+    cached_vault: tokio::sync::RwLock<Option<VaultIndex>>,
+    cached_local_models: tokio::sync::RwLock<Option<CachedLocalModelsEntry>>,
+    cached_ws_scan: tokio::sync::RwLock<Option<CachedWorkspaceScanEntry>>,
+    scheduler_lock: tokio::sync::Mutex<()>,
     tx: Sender<BackendEvent>,
     ctx: egui::Context,
 }
 
 impl BackendHandle {
     pub fn start(ctx: egui::Context) -> anyhow::Result<(Arc<Self>, Receiver<BackendEvent>)> {
+        Self::start_with_paths(ctx, CinderPaths::discover())
+    }
+
+    pub fn start_with_paths(
+        ctx: egui::Context,
+        paths: CinderPaths,
+    ) -> anyhow::Result<(Arc<Self>, Receiver<BackendEvent>)> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        let paths = BumboPaths::discover();
-        let store = Arc::new(BumboStore::init(paths.clone())?);
+        let store = Arc::new(CinderStore::init(paths.clone())?);
         let initial_privacy = rt.block_on(async { store.snapshot().await.settings.privacy_mode });
         let gate = Arc::new(NetworkGate::new(initial_privacy)?);
         let server_mgr = Arc::new(ServerManager::new(paths.engines_dir.clone()));
@@ -198,9 +239,119 @@ impl BackendHandle {
             install_jobs,
             cached_hardware: tokio::sync::RwLock::new(None),
             cached_toolchains: tokio::sync::RwLock::new(None),
+            cached_vault: tokio::sync::RwLock::new(None),
+            cached_local_models: tokio::sync::RwLock::new(None),
+            cached_ws_scan: tokio::sync::RwLock::new(None),
+            scheduler_lock: tokio::sync::Mutex::new(()),
             tx,
             ctx,
         });
+
+        // Background 4: debounced vault watcher (3s) so external markdown edits refresh backlinks/graph
+        {
+            let h = Arc::clone(&handle);
+            handle.rt.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let ws = h.store.snapshot().await.settings.active_workspace_path;
+                    if ws.trim().is_empty() {
+                        continue;
+                    }
+                    let prev_opt = h.cached_vault.read().await.clone();
+                    let Some(prev) = prev_opt else {
+                        continue;
+                    };
+                    if prev.workspace_path != ws {
+                        continue;
+                    }
+                    let prev_sig: Vec<(String, u64, u64)> = prev
+                        .notes
+                        .iter()
+                        .map(|n| (n.rel_path.clone(), n.modified_unix_secs, n.size_bytes))
+                        .collect();
+                    let ws_clone = ws.clone();
+                    let prev_for_scan = prev.clone();
+                    let next = tokio::task::spawn_blocking(move || {
+                        VaultIndex::scan_incremental(Path::new(&ws_clone), Some(&prev_for_scan))
+                    })
+                    .await
+                    .unwrap_or(prev);
+                    let next_sig: Vec<(String, u64, u64)> = next
+                        .notes
+                        .iter()
+                        .map(|n| (n.rel_path.clone(), n.modified_unix_secs, n.size_bytes))
+                        .collect();
+                    if next_sig != prev_sig {
+                        *h.cached_vault.write().await = Some(next);
+                        h.emit_snapshot(false).await;
+                    }
+                }
+            });
+        }
+
+        // Background 3: local cron automation scheduler (with launch catch-up)
+        {
+            let h = Arc::clone(&handle);
+            handle.rt.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let mut is_launch_pass = true;
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                loop {
+                    interval.tick().await;
+                    let root_snap = h.store.snapshot().await;
+                    if root_snap.settings.automations_paused {
+                        is_launch_pass = false;
+                        continue;
+                    }
+                    let now = chrono::Utc::now();
+                    let jobs = load_scheduled_jobs(h.store.paths());
+                    let due: Vec<ScheduledJob> = jobs
+                        .into_iter()
+                        .filter(|j| {
+                            j.enabled
+                                && (!is_launch_pass || j.catch_up_on_launch)
+                                && j.next_run_at.is_some_and(|nr| nr <= now)
+                        })
+                        .collect();
+                    is_launch_pass = false;
+
+                    for mut job in due {
+                        let _guard = h.scheduler_lock.lock().await;
+                        // Advance schedule immediately so repeated errors never tight-loop
+                        job.next_run_at = compute_next_run(&job.cron_expr, chrono::Utc::now()).ok();
+                        let _ = upsert_scheduled_job(h.store.paths(), job.clone());
+
+                        let snap = h.store.snapshot().await;
+                        let hw = h.hardware_snapshot(false).await;
+                        let vault_dir = snap.settings.model_vault_dir.clone();
+                        let vram = hw.primary_vram_mb;
+                        let ctx_sz = snap.settings.local_ctx_size;
+                        let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+                        let local_models = tokio::task::spawn_blocking(move || {
+                            scan_local_models_with_kv(Path::new(&vault_dir), vram, ctx_sz, kv_q)
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let ctx = HarnessContext {
+                            gate: &h.gate,
+                            store: &h.store,
+                            server_mgr: &h.server_mgr,
+                            local_models: &local_models,
+                        };
+                        let run = execute_scheduled_job(&ctx, job.clone()).await;
+                        let msg = format!("Automation '{}': {}", run.job_title, run.status);
+                        h.toast(msg.clone(), run.status == "error");
+                        if snap.settings.automations_windows_toast {
+                            send_windows_toast("Cinder Automation", &msg);
+                        }
+                        h.emit_snapshot(false).await;
+                    }
+                }
+            });
+        }
 
         // Background 1: idle VRAM auto-quench loop
         {
@@ -256,6 +407,8 @@ impl BackendHandle {
                             was_downloading_or_installing_finished: finished_now,
                         });
                         if finished_now {
+                            h.invalidate_local_models_cache().await;
+                            h.invalidate_ws_scan_cache().await;
                             h.emit_snapshot(false).await;
                         }
                     }
@@ -266,6 +419,37 @@ impl BackendHandle {
         // Emit initial full snapshot immediately
         handle.refresh_state(false);
         Ok((handle, rx))
+    }
+
+    #[cfg(test)]
+    pub fn new_for_headless_test(ctx: egui::Context, dir: &Path) -> Arc<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("headless test tokio runtime");
+        let paths = CinderPaths::from_base_dir(dir.to_path_buf());
+        let store = Arc::new(CinderStore::init(paths.clone()).expect("headless test store"));
+        let gate = Arc::new(NetworkGate::new(PrivacyMode::StrictLocal).expect("headless gate"));
+        let server_mgr = Arc::new(ServerManager::new(paths.engines_dir));
+        let download_mgr = Arc::new(DownloadManager::new());
+        let install_jobs = InstallJobManager::new();
+        let (tx, _rx) = mpsc::channel();
+        Arc::new(Self {
+            rt,
+            gate,
+            store,
+            server_mgr,
+            download_mgr,
+            install_jobs,
+            cached_hardware: tokio::sync::RwLock::new(None),
+            cached_toolchains: tokio::sync::RwLock::new(None),
+            cached_vault: tokio::sync::RwLock::new(None),
+            cached_local_models: tokio::sync::RwLock::new(None),
+            cached_ws_scan: tokio::sync::RwLock::new(None),
+            scheduler_lock: tokio::sync::Mutex::new(()),
+            tx,
+            ctx,
+        })
     }
 
     fn send(&self, ev: BackendEvent) {
@@ -283,7 +467,7 @@ impl BackendHandle {
     pub fn shutdown_local_models(&self) {
         let srv = Arc::clone(&self.server_mgr);
         let gate = Arc::clone(&self.gate);
-        let _ = self.rt.block_on(async move {
+        self.rt.block_on(async move {
             let _ = srv.stop_all_local_models(&gate).await;
         });
     }
@@ -315,6 +499,14 @@ impl BackendHandle {
         tc
     }
 
+    async fn invalidate_ws_scan_cache(&self) {
+        *self.cached_ws_scan.write().await = None;
+    }
+
+    async fn invalidate_local_models_cache(&self) {
+        *self.cached_local_models.write().await = None;
+    }
+
     async fn build_snapshot(&self, probe_live_server: bool) -> UiSnapshot {
         let snap = self.store.snapshot().await;
         let hw = self.hardware_snapshot(probe_live_server).await;
@@ -322,11 +514,48 @@ impl BackendHandle {
         let vault = snap.settings.model_vault_dir.clone();
         let vram = hw.primary_vram_mb;
         let ctx_sz = snap.settings.local_ctx_size;
-        let local_models = tokio::task::spawn_blocking(move || {
-            scan_local_models(Path::new(&vault), vram, ctx_sz)
-        })
-        .await
-        .unwrap_or_default();
+        let kv_q_str = snap.settings.local_kv_cache_type.clone();
+        let local_models = if !probe_live_server {
+            self.cached_local_models
+                .read()
+                .await
+                .as_ref()
+                .and_then(|(d, v, c, k, ts, list)| {
+                    if d == &vault
+                        && *v == vram
+                        && *c == ctx_sz
+                        && k == &kv_q_str
+                        && ts.elapsed() < std::time::Duration::from_secs(12)
+                    {
+                        Some(list.clone())
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let local_models = match local_models {
+            Some(cached) => cached,
+            None => {
+                let v_dir = vault.clone();
+                let kv_q = KvCacheQuant::from_str_lossy(&kv_q_str);
+                let fresh = tokio::task::spawn_blocking(move || {
+                    scan_local_models_with_kv(Path::new(&v_dir), vram, ctx_sz, kv_q)
+                })
+                .await
+                .unwrap_or_default();
+                *self.cached_local_models.write().await = Some((
+                    vault,
+                    vram,
+                    ctx_sz,
+                    kv_q_str,
+                    std::time::Instant::now(),
+                    fresh.clone(),
+                ));
+                fresh
+            }
+        };
 
         let (cloud_catalog, cloud_quotas) = self.store.build_cloud_catalog_and_quotas().await;
         let engine_status = self.server_mgr.engine_status(&self.gate).await;
@@ -340,32 +569,96 @@ impl BackendHandle {
         let live_activity = self.store.get_activity().await;
 
         let ws_str = snap.settings.active_workspace_path.clone();
-        let ws_tree_str = ws_str.clone();
-        let (workspace_tree, git_status) = tokio::task::spawn_blocking(move || {
-            let p = Path::new(&ws_tree_str);
-            if p.exists() {
-                (list_workspace_tree(p, 600), inspect_git_status(p))
-            } else {
-                (Vec::new(), GitWorkspaceStatus::default())
-            }
-        })
-        .await
-        .unwrap_or_default();
+        let cached_ws = if !probe_live_server {
+            self.cached_ws_scan
+                .read()
+                .await
+                .as_ref()
+                .and_then(|(p_key, ts, tree, git, deps)| {
+                    if p_key == &ws_str && ts.elapsed() < std::time::Duration::from_secs(3) {
+                        Some((tree.clone(), git.clone(), deps.clone()))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
 
         let ws_root = Path::new(&ws_str);
+        let prev_vault = self.cached_vault.read().await.clone();
+        let (workspace_tree, git_status, project_deps, vault) = match cached_ws {
+            Some((tree, git, deps)) => {
+                let v = if let Some(pv) = prev_vault {
+                    if pv.workspace_path == ws_str {
+                        pv
+                    } else {
+                        let ws_v = ws_str.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let p = Path::new(&ws_v);
+                            if p.exists() {
+                                VaultIndex::scan_incremental(p, None)
+                            } else {
+                                VaultIndex::default()
+                            }
+                        })
+                        .await
+                        .unwrap_or_default()
+                    }
+                } else {
+                    VaultIndex::default()
+                };
+                (tree, git, deps, v)
+            }
+            None => {
+                let ws_tree_str = ws_str.clone();
+                let (tree, git, deps, v) = tokio::task::spawn_blocking(move || {
+                    let p = Path::new(&ws_tree_str);
+                    if p.exists() {
+                        (
+                            list_workspace_tree(p, 600),
+                            inspect_git_status(p),
+                            inspect_project_dependencies(p),
+                            VaultIndex::scan_incremental(p, prev_vault.as_ref()),
+                        )
+                    } else {
+                        (
+                            Vec::new(),
+                            GitWorkspaceStatus::default(),
+                            ProjectDependenciesOverview::default(),
+                            VaultIndex::default(),
+                        )
+                    }
+                })
+                .await
+                .unwrap_or_default();
+                *self.cached_ws_scan.write().await = Some((
+                    ws_str.clone(),
+                    std::time::Instant::now(),
+                    tree.clone(),
+                    git.clone(),
+                    deps.clone(),
+                ));
+                (tree, git, deps, v)
+            }
+        };
+        if !vault.workspace_path.is_empty() {
+            *self.cached_vault.write().await = Some(vault.clone());
+        }
+
         let global_skills = self.store.paths().skills_dir();
         let workspace_rules = load_workspace_rules(ws_root);
         let skills = list_skills_with_global(ws_root, Some(&global_skills));
+        let skill_ledger = load_skill_ledger(&self.store.paths().skill_ledger_file());
+        let memory = load_memory_snapshot(self.store.paths(), ws_root);
 
         let toolchains = self.toolchains_snapshot(probe_live_server).await;
         let plugins_catalog =
             list_plugin_catalog_with_status(self.store.paths(), &snap.mcp_servers);
-        let ws_deps = ws_str.clone();
-        let project_deps =
-            tokio::task::spawn_blocking(move || inspect_project_dependencies(Path::new(&ws_deps)))
-                .await
-                .unwrap_or_else(|_| inspect_project_dependencies(Path::new(&ws_str)));
         let install_jobs = self.install_jobs.list().await;
+        let scheduled_jobs = load_scheduled_jobs(self.store.paths());
+        let automation_runs = load_automation_runs(self.store.paths());
+        let unread_inbox_count = automation_runs.iter().filter(|r| r.unread).count();
 
         let active_session = snap
             .sessions
@@ -394,10 +687,10 @@ impl BackendHandle {
                         if t.is_empty() {
                             None
                         } else {
-                            Some(truncate_chars(t, 2000))
+                            Some(truncate_chars(t, 400))
                         }
                     })
-                    .take(80)
+                    .take(24)
                     .collect();
                 SessionSummary {
                     id: s.id.clone(),
@@ -436,10 +729,13 @@ impl BackendHandle {
             active_session,
             workspace_tree,
             scratch_files,
+            vault,
             git_status,
             workspace_rules,
             workspace_instruction_files,
             skills,
+            skill_ledger,
+            memory,
             hardware: hw,
             local_models,
             cloud_catalog,
@@ -455,6 +751,9 @@ impl BackendHandle {
             plugins_catalog,
             project_deps,
             install_jobs,
+            scheduled_jobs,
+            automation_runs,
+            unread_inbox_count,
         }
     }
 
@@ -483,14 +782,40 @@ impl BackendHandle {
         attached_files: Vec<String>,
         attachments: Vec<MediaAttachment>,
     ) {
+        self.send_prompt_with_routing(
+            session_id,
+            message,
+            mode,
+            model_id,
+            compare_model_b,
+            attached_files,
+            attachments,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_prompt_with_routing(
+        self: &Arc<Self>,
+        session_id: String,
+        message: String,
+        mode: AgentMode,
+        model_id: String,
+        compare_model_b: Option<String>,
+        attached_files: Vec<String>,
+        attachments: Vec<MediaAttachment>,
+        allow_auto_outsource: bool,
+    ) {
         let h = Arc::clone(self);
         self.rt.spawn(async move {
             let snap = h.store.snapshot().await;
             let hw = h.hardware_snapshot(false).await;
-            let local_models = scan_local_models(
+            let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+            let local_models = scan_local_models_with_kv(
                 Path::new(&snap.settings.model_vault_dir),
                 hw.primary_vram_mb,
                 snap.settings.local_ctx_size,
+                kv_q,
             );
             let active_model = if model_id.is_empty() {
                 snap.settings.active_model_id.clone()
@@ -503,7 +828,7 @@ impl BackendHandle {
                 server_mgr: &h.server_mgr,
                 local_models: &local_models,
             };
-            let res = run_turn(
+            let res = harness_core::run_turn_with_routing(
                 &ctx,
                 &session_id,
                 &message,
@@ -512,6 +837,7 @@ impl BackendHandle {
                 compare_model_b.as_deref(),
                 attached_files,
                 attachments,
+                allow_auto_outsource,
             )
             .await;
 
@@ -524,6 +850,7 @@ impl BackendHandle {
             match res {
                 Ok(sess) => {
                     h.send(BackendEvent::TurnFinished(Ok(sess)));
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => {
@@ -577,6 +904,20 @@ impl BackendHandle {
         });
     }
 
+    pub fn enqueue_steering(&self, session_id: &str, note: String) {
+        self.store.enqueue_steering(session_id, note);
+        self.ctx.request_repaint();
+    }
+
+    pub fn remove_steering(&self, session_id: &str, idx: usize) {
+        self.store.remove_steering(session_id, idx);
+        self.ctx.request_repaint();
+    }
+
+    pub fn queued_steering(&self, session_id: &str) -> Vec<String> {
+        self.store.list_steering(session_id)
+    }
+
     pub fn abort_turn(self: &Arc<Self>) {
         let h = Arc::clone(self);
         self.rt.spawn(async move {
@@ -591,10 +932,12 @@ impl BackendHandle {
         self.rt.spawn(async move {
             let snap = h.store.snapshot().await;
             let hw = h.hardware_snapshot(false).await;
-            let local_models = scan_local_models(
+            let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+            let local_models = scan_local_models_with_kv(
                 Path::new(&snap.settings.model_vault_dir),
                 hw.primary_vram_mb,
                 snap.settings.local_ctx_size,
+                kv_q,
             );
             let ctx = HarnessContext {
                 gate: &h.gate,
@@ -628,10 +971,12 @@ impl BackendHandle {
         self.rt.spawn(async move {
             let snap = h.store.snapshot().await;
             let hw = h.hardware_snapshot(false).await;
-            let local_models = scan_local_models(
+            let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+            let local_models = scan_local_models_with_kv(
                 Path::new(&snap.settings.model_vault_dir),
                 hw.primary_vram_mb,
                 snap.settings.local_ctx_size,
+                kv_q,
             );
             let ctx = HarnessContext {
                 gate: &h.gate,
@@ -664,10 +1009,12 @@ impl BackendHandle {
         self.rt.spawn(async move {
             let snap = h.store.snapshot().await;
             let hw = h.hardware_snapshot(false).await;
-            let local_models = scan_local_models(
+            let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+            let local_models = scan_local_models_with_kv(
                 Path::new(&snap.settings.model_vault_dir),
                 hw.primary_vram_mb,
                 snap.settings.local_ctx_size,
+                kv_q,
             );
             let ctx = HarnessContext {
                 gate: &h.gate,
@@ -708,7 +1055,7 @@ impl BackendHandle {
                         attached_files: Vec::new(),
                         attachments: Vec::new(),
                     });
-                    h.send_prompt(
+                    h.send_prompt_with_routing(
                         session_id,
                         prompt_text,
                         mode,
@@ -716,6 +1063,7 @@ impl BackendHandle {
                         None,
                         attached_files,
                         attachments,
+                        false,
                     );
                 }
                 Err(e) => {
@@ -737,10 +1085,12 @@ impl BackendHandle {
         self.rt.spawn(async move {
             let snap = h.store.snapshot().await;
             let hw = h.hardware_snapshot(false).await;
-            let local_models = scan_local_models(
+            let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+            let local_models = scan_local_models_with_kv(
                 Path::new(&snap.settings.model_vault_dir),
                 hw.primary_vram_mb,
                 snap.settings.local_ctx_size,
+                kv_q,
             );
             let ctx = HarnessContext {
                 gate: &h.gate,
@@ -753,6 +1103,7 @@ impl BackendHandle {
             {
                 Ok(sess) => {
                     h.send(BackendEvent::TurnFinished(Ok(sess)));
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => {
@@ -824,6 +1175,9 @@ impl BackendHandle {
                             },
                             false,
                         );
+                        if revert_files {
+                            h.invalidate_ws_scan_cache().await;
+                        }
                         h.emit_snapshot(false).await;
                     }
                 }
@@ -847,7 +1201,54 @@ impl BackendHandle {
                 accept_checkpoint_file(&h.store, &session_id, &checkpoint_id, &rel_path).await
             };
             match res {
-                Ok(_) => h.emit_snapshot(false).await,
+                Ok(_) => {
+                    if revert {
+                        h.invalidate_ws_scan_cache().await;
+                    }
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn checkpoint_hunk_action(
+        self: &Arc<Self>,
+        session_id: String,
+        checkpoint_id: String,
+        rel_path: String,
+        hunk_index: usize,
+        revert: bool,
+    ) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let res = if revert {
+                revert_checkpoint_hunk(&h.store, &session_id, &checkpoint_id, &rel_path, hunk_index)
+                    .await
+            } else {
+                accept_checkpoint_hunk(&h.store, &session_id, &checkpoint_id, &rel_path, hunk_index)
+                    .await
+            };
+            match res {
+                Ok(_) => {
+                    if revert {
+                        h.invalidate_ws_scan_cache().await;
+                    }
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn compact_context(self: &Arc<Self>, session_id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            match compact_session_context(&h.store, &session_id).await {
+                Ok(_) => {
+                    h.toast("Compacted conversation context.", false);
+                    h.emit_snapshot(false).await;
+                }
                 Err(e) => h.toast(e.to_string(), true),
             }
         });
@@ -859,6 +1260,7 @@ impl BackendHandle {
             match rollback_entire_checkpoint(&h.store, &session_id, &checkpoint_id).await {
                 Ok(_) => {
                     h.toast("Rolled back checkpoint.", false);
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => h.toast(e.to_string(), true),
@@ -1115,7 +1517,8 @@ impl BackendHandle {
                             id: Uuid::new_v4().to_string(),
                             name: ws_name,
                             path: dest_str.clone(),
-                            is_uni_project: false,
+                            is_uni_project: harness_tools::detect_uni_workspace_dir(&dest_root),
+                            uni_course_name: None,
                         });
                     }
                     if let Some(sess) = s.sessions.iter_mut().find(|x| x.id == session_id) {
@@ -1149,6 +1552,7 @@ impl BackendHandle {
                     }
                 })
                 .await;
+            h.invalidate_ws_scan_cache().await;
             h.emit_snapshot(false).await;
         });
     }
@@ -1258,7 +1662,8 @@ impl BackendHandle {
                             id: Uuid::new_v4().to_string(),
                             name,
                             path: canon.clone(),
-                            is_uni_project: false,
+                            is_uni_project: harness_tools::detect_uni_workspace_dir(Path::new(&canon)),
+                            uni_course_name: None,
                         });
                     }
 
@@ -1301,6 +1706,7 @@ impl BackendHandle {
                 })
                 .await;
             h.toast(format!("Workspace set to {canon}"), false);
+            h.invalidate_ws_scan_cache().await;
             h.emit_snapshot(false).await;
         });
     }
@@ -1322,6 +1728,7 @@ impl BackendHandle {
                     }
                 })
                 .await;
+            h.invalidate_ws_scan_cache().await;
             h.emit_snapshot(false).await;
         });
     }
@@ -1440,8 +1847,39 @@ impl BackendHandle {
                         h.toast(format!("Failed to save {rel_path}: {e}"), true);
                     } else {
                         h.toast(format!("Saved {rel_path}"), false);
+                        h.invalidate_ws_scan_cache().await;
                         h.emit_snapshot(false).await;
                     }
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn link_unlinked_mention(
+        self: &Arc<Self>,
+        source_rel_path: String,
+        line_num: usize,
+        matched_text: String,
+        target_stem_or_title: String,
+    ) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            match link_unlinked_mention_in_file(
+                Path::new(&ws),
+                &source_rel_path,
+                line_num,
+                &matched_text,
+                &target_stem_or_title,
+            ) {
+                Ok(true) => {
+                    h.toast(format!("Linked mention in {source_rel_path}"), false);
+                    h.invalidate_ws_scan_cache().await;
+                    h.emit_snapshot(false).await;
+                }
+                Ok(false) => {
+                    h.toast("Mention could not be linked cleanly.", true);
                 }
                 Err(e) => h.toast(e.to_string(), true),
             }
@@ -1455,6 +1893,7 @@ impl BackendHandle {
             match create_workspace_file(Path::new(&ws), &rel_path) {
                 Ok(_) => {
                     h.toast(format!("Created file {rel_path}"), false);
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                     h.load_workspace_file(rel_path);
                 }
@@ -1470,6 +1909,7 @@ impl BackendHandle {
             match create_workspace_dir(Path::new(&ws), &rel_path) {
                 Ok(_) => {
                     h.toast(format!("Created folder {rel_path}"), false);
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => h.toast(e.to_string(), true),
@@ -1485,6 +1925,7 @@ impl BackendHandle {
                 Ok(new_rel) => {
                     h.toast(format!("Renamed to {new_rel}"), false);
                     h.send(BackendEvent::EntryRenamed { old_rel, new_rel });
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => h.toast(e.to_string(), true),
@@ -1500,6 +1941,7 @@ impl BackendHandle {
                 Ok(()) => {
                     h.toast(format!("Deleted {rel_path}"), false);
                     h.send(BackendEvent::EntryDeleted { rel_path });
+                    h.invalidate_ws_scan_cache().await;
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => h.toast(e.to_string(), true),
@@ -1512,6 +1954,57 @@ impl BackendHandle {
         std::thread::spawn(move || {
             if let Err(e) = harness_tools::reveal_in_file_manager(&path) {
                 h.toast(format!("Could not open file manager: {e}"), true);
+            }
+        });
+    }
+
+    pub fn open_daily_note(self: &Arc<Self>) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            match create_or_load_daily_note(Path::new(&ws), chrono::Local::now().date_naive()) {
+                Ok((rel, created)) => {
+                    h.toast(
+                        if created {
+                            format!("Created daily note {rel}")
+                        } else {
+                            format!("Opened daily note {rel}")
+                        },
+                        false,
+                    );
+                    h.invalidate_ws_scan_cache().await;
+                    h.emit_snapshot(false).await;
+                    h.load_workspace_file(rel);
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn create_note_with_content(self: &Arc<Self>, rel_path: String, content: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            match resolve_workspace_path(Path::new(&ws), &rel_path) {
+                Ok(abs) => {
+                    if !abs.exists() {
+                        if let Some(parent) = abs.parent() {
+                            if let Err(e) = std::fs::create_dir_all(parent) {
+                                h.toast(format!("Failed to create folder for {rel_path}: {e}"), true);
+                                return;
+                            }
+                        }
+                        if let Err(e) = std::fs::write(&abs, &content) {
+                            h.toast(format!("Failed to create {rel_path}: {e}"), true);
+                            return;
+                        }
+                        h.toast(format!("Created note {rel_path}"), false);
+                        h.invalidate_ws_scan_cache().await;
+                        h.emit_snapshot(false).await;
+                    }
+                    h.load_workspace_file(rel_path);
+                }
+                Err(e) => h.toast(e.to_string(), true),
             }
         });
     }
@@ -1542,9 +2035,18 @@ impl BackendHandle {
         let h = Arc::clone(self);
         self.rt.spawn(async move {
             let ws = h.store.snapshot().await.settings.active_workspace_path;
-            match save_custom_skill(Path::new(&ws), &skill) {
-                Ok(_) => {
-                    h.toast(format!("Saved skill /{}", skill.slug), false);
+            let global_dir = h.store.paths().skills_dir();
+            let ledger = h.store.paths().skill_ledger_file();
+            match save_custom_skill_with_ledger(
+                Path::new(&ws),
+                Some(&global_dir),
+                &ledger,
+                &skill,
+                "workspace",
+                "user",
+            ) {
+                Ok(rev) => {
+                    h.toast(format!("Saved skill /{} (v{})", rev.slug, rev.version), false);
                     h.emit_snapshot(false).await;
                 }
                 Err(e) => h.toast(e.to_string(), true),
@@ -1552,11 +2054,269 @@ impl BackendHandle {
         });
     }
 
-    pub fn index_kb(self: &Arc<Self>) {
+    pub fn delete_skill(self: &Arc<Self>, slug: String, scope: String) {
         let h = Arc::clone(self);
         self.rt.spawn(async move {
             let ws = h.store.snapshot().await.settings.active_workspace_path;
-            match build_workspace_index(Path::new(&ws), &h.gate).await {
+            let global_dir = h.store.paths().skills_dir();
+            let ledger = h.store.paths().skill_ledger_file();
+            match delete_custom_skill_with_ledger(
+                Path::new(&ws),
+                Some(&global_dir),
+                &ledger,
+                &slug,
+                &scope,
+                "user",
+            ) {
+                Ok(msg) => {
+                    h.toast(msg, false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn rollback_skill(self: &Arc<Self>, revision_id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            let global_dir = h.store.paths().skills_dir();
+            let ledger = h.store.paths().skill_ledger_file();
+            match rollback_skill_revision(Path::new(&ws), Some(&global_dir), &ledger, &revision_id) {
+                Ok(msg) => {
+                    h.toast(msg, false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn save_memory(self: &Arc<Self>, scope: MemoryScope, content: String, summary: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            match save_memory_direct(h.store.paths(), Path::new(&ws), scope, &content, &summary) {
+                Ok(_) => {
+                    let label = match scope {
+                        MemoryScope::User => "USER.md",
+                        MemoryScope::Workspace => "MEMORY.md",
+                    };
+                    h.toast(format!("Saved {label}"), false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn undo_memory_revision(self: &Arc<Self>, revision_id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            match undo_memory_revision(h.store.paths(), Path::new(&ws), &revision_id) {
+                Ok(rev) => {
+                    h.toast(format!("Undid memory update ({})", rev.summary), false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn approve_memory_proposal(
+        self: &Arc<Self>,
+        proposal_id: String,
+        edited_content: Option<String>,
+    ) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            match approve_memory_proposal(
+                h.store.paths(),
+                Path::new(&ws),
+                &proposal_id,
+                edited_content.as_deref(),
+            ) {
+                Ok(rev) => {
+                    h.toast(format!("Approved memory update ({})", rev.summary), false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn reject_memory_proposal(self: &Arc<Self>, proposal_id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            match reject_memory_proposal(h.store.paths(), &proposal_id) {
+                Ok(true) => {
+                    h.toast("Dismissed memory proposal", false);
+                    h.emit_snapshot(false).await;
+                }
+                Ok(false) => {
+                    h.toast("Memory proposal already resolved", false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_scheduled_job(
+        self: &Arc<Self>,
+        title: String,
+        cron_expr: String,
+        mode: JobMode,
+        prompt_or_command: String,
+        delivery: DeliveryTarget,
+        catch_up_on_launch: bool,
+        max_retries: u8,
+    ) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let ws = h.store.snapshot().await.settings.active_workspace_path;
+            if mode == JobMode::ZeroLlmScript {
+                if let Err(e) = harness_core::validate_zero_llm_command(&prompt_or_command) {
+                    h.toast(e.to_string(), true);
+                    return;
+                }
+            }
+            let next_run = match compute_next_run(&cron_expr, chrono::Utc::now()) {
+                Ok(dt) => dt,
+                Err(e) => {
+                    h.toast(e.to_string(), true);
+                    return;
+                }
+            };
+            let job = ScheduledJob {
+                id: Uuid::new_v4().to_string(),
+                title: title.clone(),
+                workspace_path: ws,
+                cron_expr,
+                mode,
+                prompt_or_command,
+                delivery,
+                enabled: true,
+                catch_up_on_launch,
+                created_at: chrono::Utc::now(),
+                last_run_at: None,
+                next_run_at: Some(next_run),
+                last_status: None,
+                max_retries: max_retries.min(5),
+                consecutive_failures: 0,
+                retry_after: None,
+            };
+            match upsert_scheduled_job(h.store.paths(), job) {
+                Ok(()) => {
+                    h.toast(format!("Scheduled automation '{title}'"), false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn toggle_scheduled_job(self: &Arc<Self>, id: String, enabled: bool) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            match toggle_scheduled_job(h.store.paths(), &id, enabled) {
+                Ok(()) => h.emit_snapshot(false).await,
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn delete_scheduled_job(self: &Arc<Self>, id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            match delete_scheduled_job(h.store.paths(), &id) {
+                Ok(()) => {
+                    h.toast("Deleted scheduled job", false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn run_scheduled_job_now(self: &Arc<Self>, id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let Some(job) = load_scheduled_jobs(h.store.paths())
+                .into_iter()
+                .find(|j| j.id == id)
+            else {
+                h.toast("Scheduled job not found", true);
+                return;
+            };
+            let _guard = h.scheduler_lock.lock().await;
+            let snap = h.store.snapshot().await;
+            let hw = h.hardware_snapshot(false).await;
+            let vault_dir = snap.settings.model_vault_dir.clone();
+            let vram = hw.primary_vram_mb;
+            let ctx_sz = snap.settings.local_ctx_size;
+            let kv_q = KvCacheQuant::from_str_lossy(&snap.settings.local_kv_cache_type);
+            let local_models = tokio::task::spawn_blocking(move || {
+                scan_local_models_with_kv(Path::new(&vault_dir), vram, ctx_sz, kv_q)
+            })
+            .await
+            .unwrap_or_default();
+            let ctx = HarnessContext {
+                gate: &h.gate,
+                store: &h.store,
+                server_mgr: &h.server_mgr,
+                local_models: &local_models,
+            };
+            let run = execute_scheduled_job(&ctx, job).await;
+            let msg = format!("Ran '{}': {}", run.job_title, run.status);
+            h.toast(msg.clone(), run.status == "error");
+            if snap.settings.automations_windows_toast {
+                send_windows_toast("Cinder Automation", &msg);
+            }
+            h.emit_snapshot(false).await;
+        });
+    }
+
+    pub fn mark_automation_run_read(self: &Arc<Self>, run_id: String) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _ = mark_run_read(h.store.paths(), &run_id);
+            h.emit_snapshot(false).await;
+        });
+    }
+
+    pub fn mark_all_automation_runs_read(self: &Arc<Self>) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _ = mark_all_runs_read(h.store.paths());
+            h.emit_snapshot(false).await;
+        });
+    }
+
+    pub fn clear_automation_runs(self: &Arc<Self>) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _ = clear_automation_runs(h.store.paths());
+            h.toast("Cleared automation inbox", false);
+            h.emit_snapshot(false).await;
+        });
+    }
+
+    pub fn index_kb(self: &Arc<Self>) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let settings = h.store.snapshot().await.settings;
+            let ws = settings.active_workspace_path;
+            let cfg = RagEmbedConfig {
+                enable_embeddings: settings.rag_enable_embeddings,
+                preferred_model: settings.rag_embedding_model,
+                llama_server_port: settings.local_server_port,
+            };
+            match build_workspace_index_with_config(Path::new(&ws), &h.gate, &cfg).await {
                 Ok(stats) => {
                     h.toast(format!("Indexed {} chunks offline.", stats.total_chunks), false);
                     h.send(BackendEvent::KnowledgeIndexed(stats));
@@ -2053,19 +2813,41 @@ impl BackendHandle {
         self.rt.spawn(async move {
             let snap = h.store.snapshot().await;
             let hw = h.hardware_snapshot(false).await;
-            let locals = scan_local_models(
+            let preset = snap.settings.model_launch_presets.get(&model_id).cloned();
+            let eff_ctx = preset
+                .as_ref()
+                .map(|p| p.ctx_size)
+                .unwrap_or(snap.settings.local_ctx_size);
+            let eff_ngl = preset
+                .as_ref()
+                .map(|p| p.gpu_layers)
+                .unwrap_or(snap.settings.local_gpu_layers);
+            let eff_kv = KvCacheQuant::from_str_lossy(
+                preset
+                    .as_ref()
+                    .map(|p| p.kv_cache_type.as_str())
+                    .unwrap_or(&snap.settings.local_kv_cache_type),
+            );
+            let locals = scan_local_models_with_kv(
                 Path::new(&snap.settings.model_vault_dir),
                 hw.primary_vram_mb,
-                snap.settings.local_ctx_size,
+                eff_ctx,
+                eff_kv,
             );
             let Some(model) = locals.iter().find(|m| m.id == model_id) else {
                 h.toast("Local model not found.", true);
                 return;
             };
+            let fit_with_eff = assess_vram_fit_with_kv(
+                model.size_bytes,
+                eff_ctx,
+                hw.primary_vram_mb,
+                eff_kv,
+            );
             let oom = harness_models::assess_oom_risk(
-                &model.vram_fit,
-                snap.settings.local_ctx_size,
-                snap.settings.local_gpu_layers,
+                &fit_with_eff,
+                eff_ctx,
+                eff_ngl,
                 hw.primary_vram_mb,
                 hw.system_ram_mb,
             );
@@ -2074,13 +2856,14 @@ impl BackendHandle {
             }
             match h
                 .server_mgr
-                .start_local_model(
+                .start_local_model_with_kv(
                     &h.gate,
                     model,
                     snap.settings.local_server_port,
-                    snap.settings.local_ctx_size,
-                    snap.settings.local_gpu_layers,
+                    eff_ctx,
+                    eff_ngl,
                     snap.settings.expose_local_api,
+                    eff_kv,
                 )
                 .await
             {
@@ -2099,6 +2882,55 @@ impl BackendHandle {
                     h.emit_snapshot(false).await;
                 }
             }
+        });
+    }
+
+    pub fn benchmark_local_model(self: &Arc<Self>) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            match h.server_mgr.benchmark_active_server(&h.gate).await {
+                Ok(t) => {
+                    let tps_str = t
+                        .last_tokens_per_sec
+                        .map(|v| format!("{v:.1} tok/s"))
+                        .unwrap_or_else(|| "- tok/s".into());
+                    let ttft_str = t
+                        .last_ttft_ms
+                        .map(|ms| format!(" · TTFT {ms} ms"))
+                        .unwrap_or_default();
+                    h.toast(format!("Benchmark: {tps_str}{ttft_str}"), false);
+                    h.emit_snapshot(false).await;
+                }
+                Err(e) => h.toast(e.to_string(), true),
+            }
+        });
+    }
+
+    pub fn save_model_preset(
+        self: &Arc<Self>,
+        model_id: String,
+        preset: Option<LocalModelPreset>,
+    ) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let label = model_id.clone();
+            let removed = preset.is_none();
+            let _ = h
+                .store
+                .update(|s| {
+                    if let Some(p) = preset {
+                        s.settings.model_launch_presets.insert(model_id, p);
+                    } else {
+                        s.settings.model_launch_presets.remove(&model_id);
+                    }
+                })
+                .await;
+            if removed {
+                h.toast(format!("Cleared custom preset for {label}"), false);
+            } else {
+                h.toast(format!("Saved launch preset for {label}"), false);
+            }
+            h.emit_snapshot(false).await;
         });
     }
 
@@ -2554,6 +3386,36 @@ impl BackendHandle {
         });
     }
 
+    pub fn set_workspace_uni_mode(
+        self: &Arc<Self>,
+        workspace_path: String,
+        is_uni: bool,
+    ) {
+        let h = Arc::clone(self);
+        self.rt.spawn(async move {
+            let norm_target = workspace_path.trim().replace('\\', "/");
+            let _ = h
+                .store
+                .update(|s| {
+                    if let Some(ws) = s.workspaces.iter_mut().find(|w| {
+                        w.path.replace('\\', "/").eq_ignore_ascii_case(&norm_target)
+                    }) {
+                        ws.is_uni_project = is_uni;
+                    }
+                })
+                .await;
+            h.toast(
+                if is_uni {
+                    "Uni & Study Mode enabled for this workspace."
+                } else {
+                    "Uni & Study Mode disabled for this workspace."
+                },
+                false,
+            );
+            h.emit_snapshot(false).await;
+        });
+    }
+
     pub fn set_workspace_trusted(self: &Arc<Self>, workspace_path: String, trusted: bool) {
         let h = Arc::clone(self);
         self.rt.spawn(async move {
@@ -2611,15 +3473,57 @@ impl BackendHandle {
     }
 }
 
+#[cfg(windows)]
+fn send_windows_toast(title: &str, body: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let ps = r#"$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$t = [System.Security.SecurityElement]::Escape($env:CINDER_TOAST_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:CINDER_TOAST_BODY)
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Cinder').Show($toast)"#;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        ps,
+    ])
+    .env("CINDER_TOAST_TITLE", title)
+    .env("CINDER_TOAST_BODY", body)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.spawn();
+}
+
+#[cfg(target_os = "macos")]
+fn send_windows_toast(title: &str, body: &str) {
+    let script = r#"display notification (system attribute "CINDER_TOAST_BODY") with title (system attribute "CINDER_TOAST_TITLE")"#;
+    let mut cmd = std::process::Command::new("osascript");
+    cmd.args(["-e", script])
+        .env("CINDER_TOAST_TITLE", title)
+        .env("CINDER_TOAST_BODY", body)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn send_windows_toast(_title: &str, _body: &str) {}
+
 const TERMINAL_CWD_MARKER: &str = "__CINDER_CWD_MARKER__:";
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut count = 0usize;
-    for (idx, _) in s.char_indices() {
+    for (count, (idx, _)) in s.char_indices().enumerate() {
         if count == max_chars {
             return format!("{}…", &s[..idx]);
         }
-        count += 1;
     }
     s.to_string()
 }
@@ -2651,10 +3555,10 @@ mod tests {
 
     #[test]
     fn parse_terminal_cwd_marker_strips_marker_and_extracts_path() {
-        let raw = "cargo check ok\nFinished in 0.4s\n__CINDER_CWD_MARKER__:C:\\Projects\\Bumbo\\crates\n";
+        let raw = "cargo check ok\nFinished in 0.4s\n__CINDER_CWD_MARKER__:C:\\Projects\\Cinder\\crates\n";
         let (out, cwd) = parse_terminal_cwd_marker(raw);
         assert_eq!(out, "cargo check ok\nFinished in 0.4s");
-        assert_eq!(cwd.as_deref(), Some("C:\\Projects\\Bumbo\\crates"));
+        assert_eq!(cwd.as_deref(), Some("C:\\Projects\\Cinder\\crates"));
 
         let no_marker = "only output\n";
         let (out2, cwd2) = parse_terminal_cwd_marker(no_marker);

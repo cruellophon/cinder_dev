@@ -20,6 +20,7 @@ pub enum Icon {
     Flame,
     Blocks,
     Sliders,
+    GitBranch,
     Key,
     Cpu,
     Shield,
@@ -194,6 +195,16 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(-0.34, 0.18), p(-0.22, 0.18)], stroke);
             painter.line_segment([p(-0.04, 0.18), p(0.34, 0.18)], stroke);
             painter.circle_stroke(p(-0.13, 0.18), s * 0.09, stroke);
+        }
+        Icon::GitBranch => {
+            painter.circle_stroke(p(-0.20, -0.24), s * 0.09, stroke);
+            painter.circle_stroke(p(-0.20, 0.24), s * 0.09, stroke);
+            painter.circle_stroke(p(0.20, -0.10), s * 0.09, stroke);
+            painter.line_segment([p(-0.20, -0.15), p(-0.20, 0.15)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(0.20, -0.01), p(0.18, 0.12), p(-0.11, 0.18)],
+                stroke,
+            ));
         }
         Icon::Key => {
             painter.circle_stroke(p(-0.18, 0.0), s * 0.16, stroke);

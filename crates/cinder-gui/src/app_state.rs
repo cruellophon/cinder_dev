@@ -10,13 +10,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForgeTab {
-    Vault,
-    Hub,
-    Quotas,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotasTabFilter {
     Available,
     Paid,
@@ -24,19 +17,44 @@ pub enum QuotasTabFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CustomTab {
-    Plugins,
+pub enum SidebarTab {
+    Chats,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceFocus {
+    Chat,
+    Stage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelsSubTab {
+    Providers,
+    Vault,
+    Hub,
+    Quotas,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSubTab {
+    Autonomy,
+    Memory,
     Skills,
-    Mcp,
     Rules,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MainView {
-    Chat,
-    Automations,
-    Forge(ForgeTab),
-    Customizations(CustomTab),
+pub enum ExtensionsSubTab {
+    Plugins,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationsSubTab {
+    Inbox,
+    Schedules,
+    Playbooks,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +132,54 @@ pub enum StageTab {
     Editor,
     Artifacts,
     Diffs,
+    Graph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownViewMode {
+    Source,
+    SplitLive,
+    Reading,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GraphNodePhysics {
+    pub pos: egui::Vec2,
+    pub vel: egui::Vec2,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphViewState {
+    /// 0 = Full Vault, 1 = Local 1-hop, 2 = Local 2-hop
+    pub scope_hops: u8,
+    pub selected_folder: Option<String>,
+    pub hide_orphans: bool,
+    pub filter_query: String,
+    pub selected_tag: Option<String>,
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    pub nodes: HashMap<String, GraphNodePhysics>,
+    pub dragging_node: Option<String>,
+    pub settled_steps: u32,
+    pub last_vault_sig: usize,
+}
+
+impl Default for GraphViewState {
+    fn default() -> Self {
+        Self {
+            scope_hops: 0,
+            selected_folder: None,
+            hide_orphans: false,
+            filter_query: String::new(),
+            selected_tag: None,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            nodes: HashMap::new(),
+            dragging_node: None,
+            settled_steps: 0,
+            last_vault_sig: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,31 +190,34 @@ pub enum DiffsViewMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    Appearance,
-    Models,
-    Engine,
-    Agent,
-    Privacy,
+    General,
+    ModelsForge,
+    AgentMemory,
+    Extensions,
+    Automations,
+    PrivacySecurity,
 }
 
 impl SettingsTab {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance",
-            Self::Models => "Models & Keys",
-            Self::Engine => "Local Forge & GPU",
-            Self::Agent => "Agent & Autonomy",
-            Self::Privacy => "Privacy & Audit",
+            Self::General => "General & Appearance",
+            Self::ModelsForge => "Models & Local Forge",
+            Self::AgentMemory => "Agent, Rules & Skills",
+            Self::Extensions => "Extensions (Plugins & MCP)",
+            Self::Automations => "Automations & Playbooks",
+            Self::PrivacySecurity => "Privacy & Security",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "Customize surface contrast, ember glow accent, readability, and message metrics.",
-            Self::Models => "Manage reachable model filtering, automatic quota fallback, and API credentials.",
-            Self::Engine => "Configure GGUF storage, VRAM residency limits, and runtime inference backends.",
-            Self::Agent => "Control network boundary, tool approvals, dual-model orchestration, and instructions.",
-            Self::Privacy => "Inspect outbound network boundaries and live privacy audit logs.",
+            Self::General => "Theme colorways, accent glow, readability, and message metrics.",
+            Self::ModelsForge => "API keys, local GGUF vault, GPU engine, Hugging Face downloads, and quotas.",
+            Self::AgentMemory => "Tool approvals, Posture 2 runtimes, orchestrator, workspace rules, skills, and RAG.",
+            Self::Extensions => "Curated plugins, MCP servers, project dependencies, and Antigravity sync.",
+            Self::Automations => "Standing workspace routines, workflow playbooks, and scheduled tasks.",
+            Self::PrivacySecurity => "Strict Local / Hybrid network posture, encrypted credential vault, workspace trust, and audit log.",
         }
     }
 }
@@ -160,21 +229,29 @@ pub struct EditorTab {
     pub kind: String, // "text" | "image" | "pdf" | "binary"
     pub content: String,
     pub saved_content: String,
-    pub preview_mode: bool,
+    pub md_mode: MarkdownViewMode,
     pub bytes: Vec<u8>,
     pub size_bytes: u64,
 }
 
 impl EditorTab {
     pub fn from_payload(p: OpenedFilePayload) -> Self {
-        let preview = p.kind != "text";
+        let lower = p.rel_path.to_ascii_lowercase();
+        let is_md = lower.ends_with(".md") || lower.ends_with(".markdown");
+        let md_mode = if p.kind != "text" {
+            MarkdownViewMode::Reading
+        } else if is_md {
+            MarkdownViewMode::SplitLive
+        } else {
+            MarkdownViewMode::Source
+        };
         Self {
             rel_path: p.rel_path,
             abs_path: p.abs_path,
             kind: p.kind,
             content: p.content.clone(),
             saved_content: p.content,
-            preview_mode: preview,
+            md_mode,
             bytes: p.bytes,
             size_bytes: p.size_bytes,
         }
@@ -182,6 +259,116 @@ impl EditorTab {
 
     pub fn is_dirty(&self) -> bool {
         self.kind == "text" && self.content != self.saved_content
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnErrorKind {
+    StrictLocalBlocked,
+    MissingApiKey(String),
+    ContextOverflow,
+    LocalOomOrCrash,
+    RateLimitedOrQuota,
+    LocalEngineMissing,
+    Generic,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructuredTurnError {
+    pub kind: TurnErrorKind,
+    pub title: String,
+    pub guidance: String,
+    pub raw_detail: String,
+    pub show_raw: bool,
+}
+
+pub fn classify_turn_error(raw: &str) -> StructuredTurnError {
+    let low = raw.to_ascii_lowercase();
+    let (kind, title, guidance) = if low.contains("strict local mode blocked")
+        || low.contains("strict local")
+            && (low.contains("blocked") || low.contains("external"))
+    {
+        (
+            TurnErrorKind::StrictLocalBlocked,
+            "Blocked by Strict Local Mode".to_string(),
+            "Outbound requests are disabled while Strict Local Mode is active. Switch to Hybrid Mode to call cloud models, or pick a local GGUF/Ollama model.".to_string(),
+        )
+    } else if low.contains("api key")
+        || low.contains("no configured key")
+        || low.contains("not configured")
+        || (low.contains("401") && (low.contains("unauthorized") || low.contains("invalid")))
+        || low.contains("invalid x-api-key")
+    {
+        let provider = if low.contains("anthropic") || low.contains("claude") {
+            "Anthropic"
+        } else if low.contains("openrouter") {
+            "OpenRouter"
+        } else if low.contains("gemini") || low.contains("google") {
+            "Google Gemini"
+        } else {
+            "Provider"
+        };
+        (
+            TurnErrorKind::MissingApiKey(provider.to_string()),
+            format!("{provider} API Key Required"),
+            format!("Add or verify your {provider} credential in Models -> Providers before sending requests to this model."),
+        )
+    } else if low.contains("exceeds the available context size")
+        || low.contains("context_length_exceeded")
+        || low.contains("maximum context length")
+        || low.contains("too many tokens")
+        || low.contains("prompt is too long")
+    {
+        (
+            TurnErrorKind::ContextOverflow,
+            "Context Window Full".to_string(),
+            "This conversation exceeded the model's context limit. Compact older messages with /compact or increase the local context size.".to_string(),
+        )
+    } else if low.contains("llama-server")
+        && (low.contains("not installed") || low.contains("missing") || low.contains("not found"))
+        || low.contains("local engine is not installed")
+    {
+        (
+            TurnErrorKind::LocalEngineMissing,
+            "Local Inference Engine Missing".to_string(),
+            "Install llama-server or start Ollama on 127.0.0.1:11434 from Models -> Vault before running local GGUF models.".to_string(),
+        )
+    } else if low.contains("out of memory")
+        || low.contains("cuda") && (low.contains("oom") || low.contains("alloc") || low.contains("memory"))
+        || low.contains("ggml_assert")
+        || low.contains("llama") && (low.contains("crashed") || low.contains("exited") || low.contains("reset"))
+        || low.contains("connection reset")
+    {
+        (
+            TurnErrorKind::LocalOomOrCrash,
+            "Local Model Engine Stopped / Out of VRAM".to_string(),
+            "Quench unused VRAM, drop the local context length to 8k/16k, or pick a smaller quant in Models -> Vault.".to_string(),
+        )
+    } else if low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("quota")
+        || low.contains("resource_exhausted")
+        || low.contains("insufficient") && low.contains("credit")
+    {
+        (
+            TurnErrorKind::RateLimitedOrQuota,
+            "Provider Quota or Rate Limit Reached".to_string(),
+            "Wait briefly before retrying, configure a Fallback Chain, or inspect your provider limits in Models -> Quotas.".to_string(),
+        )
+    } else {
+        (
+            TurnErrorKind::Generic,
+            "Model Turn Failed".to_string(),
+            "The model could not complete this turn. Inspect the technical details below or retry.".to_string(),
+        )
+    };
+
+    StructuredTurnError {
+        kind,
+        title,
+        guidance,
+        raw_detail: raw.trim().to_string(),
+        show_raw: false,
     }
 }
 
@@ -223,6 +410,67 @@ pub enum PromptModal {
         title: String,
         cache_key: String,
     },
+    CreateMissingNote {
+        raw_target: String,
+        candidate_rel_path: String,
+    },
+    ConfirmRevertFiles {
+        session_id: String,
+        user_msg_idx: usize,
+        affected_files: Vec<(String, bool)>,
+    },
+}
+
+/// Groups direct and OpenRouter-proxied model IDs under a canonical lab vendor key + display label.
+pub fn classify_model_vendor(id: &str, provider: ProviderKind) -> (&'static str, &'static str) {
+    let lower = id.to_ascii_lowercase();
+    if matches!(provider, ProviderKind::LocalLlama | ProviderKind::LocalOllama)
+        || lower.starts_with("local::")
+    {
+        return ("local", "Local");
+    }
+    if provider == ProviderKind::Anthropic
+        || lower.starts_with("anthropic/")
+        || lower.contains("claude")
+    {
+        return ("anthropic", "Anthropic");
+    }
+    if lower.starts_with("openai/")
+        || lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("chatgpt-")
+    {
+        return ("openai", "OpenAI");
+    }
+    if provider == ProviderKind::GoogleGemini
+        || lower.starts_with("google/")
+        || lower.starts_with("gemini-")
+        || lower.starts_with("gemma-")
+    {
+        return ("google", "Google");
+    }
+    if lower.starts_with("deepseek/") || lower.contains("deepseek") {
+        return ("deepseek", "DeepSeek");
+    }
+    if lower.starts_with("x-ai/") || lower.contains("grok") {
+        return ("xai", "xAI");
+    }
+    if lower.starts_with("meta-llama/") || lower.contains("llama") {
+        return ("meta", "Meta");
+    }
+    if lower.starts_with("qwen/") || lower.contains("qwen") || lower.contains("qwq") {
+        return ("qwen", "Qwen");
+    }
+    if lower.starts_with("mistralai/")
+        || lower.contains("mistral")
+        || lower.contains("codestral")
+        || lower.contains("pixtral")
+    {
+        return ("mistral", "Mistral");
+    }
+    ("other", "Other")
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +481,9 @@ pub struct SelectableModel {
     pub badge: String,
     pub provider_label: String,
     pub category: String, // "local" | "google" | "cloud"
+    pub vendor: String,   // "local" | "anthropic" | "openai" | "google" | "deepseek" | "xai" | "meta" | "qwen" | "mistral" | "other"
+    pub is_free: bool,
+    pub context_window: u64,
     pub reachable: bool,
     pub requires_payment: bool,
     pub is_local: bool,
@@ -246,18 +497,22 @@ pub struct GuiState {
 
     // Layout toggles & resizable widths
     pub show_sidebar: bool,
+    pub sidebar_tab: SidebarTab,
     pub show_workbench: bool,
-    pub show_explorer: bool,
+    pub workspace_focus: WorkspaceFocus,
+    pub dock_chat_when_stage_focused: bool,
     pub sidebar_width: f32,
-    pub explorer_width: f32,
     pub show_terminal: bool,
     pub terminal_height: f32,
 
-    // Active views
-    pub main_view: MainView,
+    // Active views & unified settings sub-tabs
     pub stage_tab: StageTab,
     pub settings_tab: SettingsTab,
+    pub models_sub_tab: ModelsSubTab,
+    pub agent_sub_tab: AgentSubTab,
+    pub extensions_sub_tab: ExtensionsSubTab,
     pub show_settings_modal: bool,
+    pub settings_in_hub: bool,
     pub settings_search: String,
     pub show_cmd_palette: bool,
     pub show_status_popover: bool,
@@ -267,8 +522,8 @@ pub struct GuiState {
     pub ctrl_v_latch: bool,
     pub dragging_explorer_item: Option<(String, bool)>,
 
-    // Navigation history
-    pub nav_history: Vec<(MainView, String)>,
+    // Session navigation history
+    pub session_history: Vec<String>,
     pub nav_idx: isize,
 
     // Sidebar / Projects / Explorer state
@@ -287,18 +542,23 @@ pub struct GuiState {
     pub selected_question_opts: HashSet<String>,
     pub question_custom_text: String,
     pub model_search: String,
-    pub model_cat: String, // "all" | "local" | "google" | "cloud"
+    pub model_cat: String, // "all" | "local" | "anthropic" | "openai" | "google" | "deepseek" | "xai" | "meta" | "qwen" | "mistral" | "other"
+    pub model_free_only: bool,
+    pub model_sort: String, // "featured" | "name" | "context"
+    pub hub_model_search: String,
     pub show_model_popover: bool,
     pub attach_ws_filter: String,
     pub is_generating: bool,
     pub turn_started_at: Option<Instant>,
 
-    // Editor & Terminal
+    // Editor, Terminal & Knowledge Vault
     pub editor_tabs: Vec<EditorTab>,
     pub active_tab_path: Option<String>,
     pub editor_find_open: bool,
     pub editor_find_query: String,
     pub editor_replace_query: String,
+    pub show_md_inspector: bool,
+    pub graph_state: GraphViewState,
     pub terminal_cmd: String,
     pub terminal_output: String,
     pub terminal_cwd: String,
@@ -330,6 +590,8 @@ pub struct GuiState {
     pub key_brave: String,
     pub verify_statuses: Vec<ProviderVerifyStatus>,
     pub quotas_filter: QuotasTabFilter,
+    pub quotas_search: String,
+    pub quotas_vendor_filter: String,
     pub alias_target_model_id: String,
     pub alias_name_draft: String,
     pub fallback_chain_add_draft: String,
@@ -351,6 +613,15 @@ pub struct GuiState {
     // Customizations & Rules
     pub rules_draft: String,
     pub rules_dirty: bool,
+    pub user_memory_draft: String,
+    pub user_memory_dirty: bool,
+    pub ws_memory_draft: String,
+    pub ws_memory_dirty: bool,
+    pub memory_synced_ws: String,
+    pub editing_memory_proposal_id: Option<String>,
+    pub editing_memory_proposal_draft: String,
+    pub unlinked_mentions_key: (String, usize),
+    pub unlinked_mentions_cached: Vec<harness_tools::vault::UnlinkedMention>,
     pub custom_sys_draft: String,
     pub kb_stats: Option<IndexStats>,
     pub kb_query: String,
@@ -365,9 +636,29 @@ pub struct GuiState {
     pub mcp_transport: String,
     pub mcp_target: String,
 
-    // Automations
+    // Automations & Scheduler
     pub automations: Vec<AutomationPlaybook>,
     pub auto_index_on_workspace_switch: bool,
+    pub automations_sub_tab: AutomationsSubTab,
+    pub show_new_schedule_form: bool,
+    pub sched_title_draft: String,
+    pub sched_cron_draft: String,
+    pub sched_mode_draft: harness_core::JobMode,
+    pub sched_delivery_draft: harness_core::DeliveryTarget,
+    pub sched_payload_draft: String,
+    pub sched_catch_up_draft: bool,
+    pub sched_max_retries_draft: u8,
+    pub sched_builder_freq: u8,
+    pub sched_builder_hour: u8,
+    pub sched_builder_minute: u8,
+    pub sched_builder_interval_min: u8,
+    pub sched_builder_weekday: u8,
+    pub selected_automation_run_id: Option<String>,
+    pub editing_model_preset_id: Option<String>,
+    pub preset_ctx_draft: u32,
+    pub preset_ngl_draft: i32,
+    pub preset_kv_draft: String,
+    pub preset_temp_draft: f32,
     pub show_new_automation_form: bool,
     pub auto_title_draft: String,
     pub auto_category_draft: String,
@@ -381,27 +672,43 @@ pub struct GuiState {
     pub cmd_selected_idx: usize,
     pub autocomplete_idx: usize,
     pub prompt_modal: PromptModal,
+    pub show_shortcuts_modal: bool,
+    pub show_onboarding_wizard: bool,
+    pub onboarding_step: u8,
+    pub onboarding_dismissed_session: bool,
+    pub focus_settings_search_next: bool,
 
-    // Toasts & Image Texture Cache
+    // Toasts, Errors & Image Texture Cache
     pub toast: Option<(String, bool, Instant)>,
+    pub last_turn_error: Option<StructuredTurnError>,
     pub textures: HashMap<String, egui::TextureHandle>,
+}
+
+impl Default for GuiState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GuiState {
     pub fn new() -> Self {
         Self {
             snap: None,
-            show_sidebar: true,
+            show_sidebar: false,
+            sidebar_tab: SidebarTab::Chats,
             show_workbench: false,
-            show_explorer: false,
-            sidebar_width: 242.0,
-            explorer_width: 256.0,
+            workspace_focus: WorkspaceFocus::Chat,
+            dock_chat_when_stage_focused: true,
+            sidebar_width: 248.0,
             show_terminal: false,
             terminal_height: 190.0,
-            main_view: MainView::Chat,
             stage_tab: StageTab::Artifacts,
-            settings_tab: SettingsTab::Appearance,
+            settings_tab: SettingsTab::General,
+            models_sub_tab: ModelsSubTab::Providers,
+            agent_sub_tab: AgentSubTab::Autonomy,
+            extensions_sub_tab: ExtensionsSubTab::Plugins,
             show_settings_modal: false,
+            settings_in_hub: true,
             settings_search: String::new(),
             show_cmd_palette: false,
             show_status_popover: false,
@@ -410,8 +717,8 @@ impl GuiState {
             last_ctrl_down_at: None,
             ctrl_v_latch: false,
             dragging_explorer_item: None,
-            nav_history: vec![(MainView::Chat, String::new())],
-            nav_idx: 0,
+            session_history: Vec::new(),
+            nav_idx: -1,
             expanded_projects: HashSet::new(),
             expanded_project_all: HashSet::new(),
             did_init_projects: false,
@@ -426,6 +733,9 @@ impl GuiState {
             question_custom_text: String::new(),
             model_search: String::new(),
             model_cat: "all".into(),
+            model_free_only: false,
+            model_sort: "featured".into(),
+            hub_model_search: String::new(),
             show_model_popover: false,
             attach_ws_filter: String::new(),
             is_generating: false,
@@ -435,6 +745,8 @@ impl GuiState {
             editor_find_open: false,
             editor_find_query: String::new(),
             editor_replace_query: String::new(),
+            show_md_inspector: true,
+            graph_state: GraphViewState::default(),
             terminal_cmd: String::new(),
             terminal_output: "Ready. Run any command inside your active workspace.".into(),
             terminal_cwd: String::new(),
@@ -462,6 +774,8 @@ impl GuiState {
             key_brave: String::new(),
             verify_statuses: Vec::new(),
             quotas_filter: QuotasTabFilter::Available,
+            quotas_search: String::new(),
+            quotas_vendor_filter: "all".into(),
             alias_target_model_id: String::new(),
             alias_name_draft: String::new(),
             fallback_chain_add_draft: String::new(),
@@ -479,6 +793,15 @@ impl GuiState {
             mcp_probes: HashMap::new(),
             rules_draft: String::new(),
             rules_dirty: false,
+            user_memory_draft: String::new(),
+            user_memory_dirty: false,
+            ws_memory_draft: String::new(),
+            ws_memory_dirty: false,
+            memory_synced_ws: String::new(),
+            editing_memory_proposal_id: None,
+            editing_memory_proposal_draft: String::new(),
+            unlinked_mentions_key: (String::new(), 0),
+            unlinked_mentions_cached: Vec::new(),
             custom_sys_draft: String::new(),
             kb_stats: None,
             kb_query: String::new(),
@@ -494,6 +817,26 @@ impl GuiState {
             mcp_target: String::new(),
             automations: default_automation_playbooks(),
             auto_index_on_workspace_switch: true,
+            automations_sub_tab: AutomationsSubTab::Schedules,
+            show_new_schedule_form: false,
+            sched_title_draft: String::new(),
+            sched_cron_draft: "0 9 * * *".into(),
+            sched_mode_draft: harness_core::JobMode::AgentReadOnly,
+            sched_delivery_draft: harness_core::DeliveryTarget::InboxOnly,
+            sched_payload_draft: String::new(),
+            sched_catch_up_draft: true,
+            sched_max_retries_draft: 1,
+            sched_builder_freq: 2,
+            sched_builder_hour: 9,
+            sched_builder_minute: 0,
+            sched_builder_interval_min: 15,
+            sched_builder_weekday: 1,
+            selected_automation_run_id: None,
+            editing_model_preset_id: None,
+            preset_ctx_draft: 32768,
+            preset_ngl_draft: 99,
+            preset_kv_draft: "q8_0".into(),
+            preset_temp_draft: 0.2,
             show_new_automation_form: false,
             auto_title_draft: String::new(),
             auto_category_draft: "Uni Helper".into(),
@@ -505,7 +848,13 @@ impl GuiState {
             cmd_selected_idx: 0,
             autocomplete_idx: 0,
             prompt_modal: PromptModal::None,
+            show_shortcuts_modal: false,
+            show_onboarding_wizard: false,
+            onboarding_step: 0,
+            onboarding_dismissed_session: false,
+            focus_settings_search_next: false,
             toast: None,
+            last_turn_error: None,
             textures: HashMap::new(),
         }
     }
@@ -568,56 +917,146 @@ impl GuiState {
         }
     }
 
-    pub fn switch_main_view(&mut self, view: MainView, record_history: bool) {
-        self.main_view = view;
+    pub fn return_to_workspace(&mut self) {
         self.show_settings_modal = false;
         self.close_transient_popovers();
-        if record_history {
-            let sid = self
-                .snap
-                .as_ref()
-                .map(|s| s.settings.active_session_id.clone())
-                .unwrap_or_default();
-            let should_push = self
-                .nav_history
-                .get(self.nav_idx.max(0) as usize)
-                .map(|prev| prev.0 != view || prev.1 != sid)
-                .unwrap_or(true);
-            if should_push {
-                let cut = (self.nav_idx + 1).max(0) as usize;
-                self.nav_history.truncate(cut);
-                self.nav_history.push((view, sid));
-                if self.nav_history.len() > 30 {
-                    self.nav_history.remove(0);
-                }
-                self.nav_idx = self.nav_history.len() as isize - 1;
+    }
+
+    pub fn record_session_nav(&mut self, sid: String) {
+        if sid.is_empty() {
+            return;
+        }
+        let already = self
+            .session_history
+            .get(self.nav_idx.max(0) as usize)
+            .map(|prev| prev == &sid)
+            .unwrap_or(false);
+        if !already {
+            let cut = (self.nav_idx + 1).max(0) as usize;
+            self.session_history.truncate(cut);
+            self.session_history.push(sid);
+            if self.session_history.len() > 30 {
+                self.session_history.remove(0);
             }
+            self.nav_idx = self.session_history.len() as isize - 1;
         }
     }
 
     pub fn open_stage_tab(&mut self, tab: StageTab) {
-        self.main_view = MainView::Chat;
         self.show_settings_modal = false;
         self.close_transient_popovers();
         self.stage_tab = tab;
         self.show_workbench = true;
     }
 
-    pub fn open_settings(&mut self, tab: SettingsTab) {
+    pub fn navigate_to_wikilink(&mut self, backend: &Arc<BackendHandle>, raw_target: &str) {
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(snap) = self.snap.as_ref() {
+            if let Some(note) = snap.vault.find_note(trimmed) {
+                backend.load_workspace_file(note.rel_path.clone());
+                return;
+            }
+            let candidate_rel_path = snap.vault.suggest_note_rel_path(trimmed);
+            self.prompt_modal = PromptModal::CreateMissingNote {
+                raw_target: trimmed.to_string(),
+                candidate_rel_path,
+            };
+        } else {
+            let mut candidate = trimmed.replace('\\', "/");
+            if !candidate.to_ascii_lowercase().ends_with(".md") {
+                candidate.push_str(".md");
+            }
+            self.prompt_modal = PromptModal::CreateMissingNote {
+                raw_target: trimmed.to_string(),
+                candidate_rel_path: candidate,
+            };
+        }
+    }
+
+    pub fn close_workbench(&mut self) {
+        self.show_workbench = false;
+        self.workspace_focus = WorkspaceFocus::Chat;
+    }
+
+    pub fn toggle_workbench(&mut self) {
+        if self.show_workbench {
+            self.close_workbench();
+        } else {
+            self.show_settings_modal = false;
+            self.show_workbench = true;
+        }
+    }
+
+    pub fn toggle_workspace_focus(&mut self) {
+        self.show_settings_modal = false;
+        self.close_transient_popovers();
+        match self.workspace_focus {
+            WorkspaceFocus::Chat => {
+                self.show_workbench = true;
+                self.workspace_focus = WorkspaceFocus::Stage;
+            }
+            WorkspaceFocus::Stage => {
+                self.workspace_focus = WorkspaceFocus::Chat;
+            }
+        }
+    }
+
+    pub fn open_files_sidebar(&mut self) {
+        self.show_settings_modal = false;
+        self.show_sidebar = true;
+        self.sidebar_tab = SidebarTab::Files;
+    }
+
+    pub fn toggle_files_sidebar(&mut self) {
+        self.show_settings_modal = false;
+        if self.show_sidebar && self.sidebar_tab == SidebarTab::Files {
+            self.sidebar_tab = SidebarTab::Chats;
+        } else {
+            self.open_files_sidebar();
+        }
+    }
+
+    pub fn open_settings_hub(&mut self) {
         self.settings_search.clear();
-        self.settings_tab = tab;
+        self.settings_in_hub = true;
         self.show_settings_modal = true;
         self.close_transient_popovers();
     }
 
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_search.clear();
+        self.settings_tab = tab;
+        self.settings_in_hub = false;
+        self.show_settings_modal = true;
+        self.close_transient_popovers();
+    }
+
+    pub fn open_models_settings(&mut self, sub: ModelsSubTab) {
+        self.models_sub_tab = sub;
+        self.open_settings(SettingsTab::ModelsForge);
+    }
+
+    pub fn open_agent_settings(&mut self, sub: AgentSubTab) {
+        self.agent_sub_tab = sub;
+        self.open_settings(SettingsTab::AgentMemory);
+    }
+
+    pub fn open_extensions_settings(&mut self, sub: ExtensionsSubTab) {
+        self.extensions_sub_tab = sub;
+        self.open_settings(SettingsTab::Extensions);
+    }
+
     pub fn navigate_history(&mut self, delta: isize, backend: &Arc<BackendHandle>) {
         let target = self.nav_idx + delta;
-        if target < 0 || (target as usize) >= self.nav_history.len() {
+        if target < 0 || (target as usize) >= self.session_history.len() {
             return;
         }
         self.nav_idx = target;
-        let (view, sid) = self.nav_history[target as usize].clone();
-        self.switch_main_view(view, false);
+        self.return_to_workspace();
+        let sid = self.session_history[target as usize].clone();
         if !sid.is_empty()
             && self
                 .snap
@@ -639,6 +1078,14 @@ impl GuiState {
         }
         if !self.rules_dirty {
             self.rules_draft = snap.workspace_rules.clone();
+        }
+        if !self.user_memory_dirty {
+            self.user_memory_draft = snap.memory.user_memory.clone();
+        }
+        if self.memory_synced_ws != snap.settings.active_workspace_path || !self.ws_memory_dirty {
+            self.memory_synced_ws = snap.settings.active_workspace_path.clone();
+            self.ws_memory_draft = snap.memory.workspace_memory.clone();
+            self.ws_memory_dirty = false;
         }
         if self.custom_sys_draft.is_empty() {
             self.custom_sys_draft = snap.settings.ui.custom_system_prompt.clone();
@@ -667,6 +1114,9 @@ impl GuiState {
             self.expanded_projects
                 .insert(norm_path(&snap.settings.active_workspace_path));
             self.did_init_projects = true;
+        }
+        if self.session_history.is_empty() && !snap.settings.active_session_id.is_empty() {
+            self.record_session_nav(snap.settings.active_session_id.clone());
         }
     }
 
@@ -698,6 +1148,9 @@ impl GuiState {
                 badge: m.vram_fit.label.clone(),
                 provider_label: "Local".into(),
                 category: "local".into(),
+                vendor: "local".into(),
+                is_free: true,
+                context_window: snap.settings.local_ctx_size as u64,
                 reachable: true,
                 requires_payment: false,
                 is_local: true,
@@ -719,13 +1172,24 @@ impl GuiState {
             if only_reach && !m.reachable {
                 continue;
             }
+            let (vendor_key, vendor_lbl) = classify_model_vendor(&m.id, m.provider);
             let (prov_label, cat) = match m.provider {
-                ProviderKind::GoogleGemini => ("Gemini", "google"),
-                ProviderKind::Anthropic => ("Claude", "cloud"),
-                ProviderKind::OpenRouter => ("OpenRouter", "cloud"),
+                ProviderKind::GoogleGemini => ("Google", "google"),
+                ProviderKind::Anthropic => ("Anthropic", "cloud"),
+                ProviderKind::OpenRouter => {
+                    let lbl = if vendor_key == "other" {
+                        "OpenRouter"
+                    } else {
+                        vendor_lbl
+                    };
+                    (lbl, if vendor_key == "google" { "google" } else { "cloud" })
+                }
                 ProviderKind::OpenAiCompat => ("Custom", "cloud"),
                 _ => ("Cloud", "cloud"),
             };
+            let is_free = m.id.ends_with(":free")
+                || m.tier_note.to_ascii_lowercase().contains("free")
+                || (m.provider == ProviderKind::GoogleGemini && !m.requires_payment);
             let resolved_name = snap
                 .settings
                 .resolve_model_alias(&m.id, &m.display_name)
@@ -741,10 +1205,16 @@ impl GuiState {
             } else {
                 "Ready".to_string()
             };
+            let route_note = if m.provider == ProviderKind::OpenRouter {
+                " (via OpenRouter)"
+            } else {
+                ""
+            };
             let quota_tooltip = if let Some(q) = quota_snap {
                 format!(
-                    "ID: {}\nDaily quota: {:.0}% remaining\nToday: {} reqs · {} tok · RPM {}/{}",
+                    "ID: {}{}\nDaily quota: {:.0}% remaining\nToday: {} reqs · {} tok · RPM {}/{}",
                     m.id,
+                    route_note,
                     q.remaining_daily_pct,
                     q.rpd_used,
                     q.tokens_today,
@@ -752,7 +1222,7 @@ impl GuiState {
                     q.rpm_limit
                 )
             } else {
-                format!("ID: {}\n{}", m.id, m.reachability_reason)
+                format!("ID: {}{}\n{}", m.id, route_note, m.reachability_reason)
             };
             out.push(SelectableModel {
                 id: m.id.clone(),
@@ -767,6 +1237,9 @@ impl GuiState {
                 },
                 provider_label: prov_label.into(),
                 category: cat.into(),
+                vendor: vendor_key.into(),
+                is_free,
+                context_window: m.context_window,
                 reachable: m.reachable,
                 requires_payment: m.requires_payment,
                 is_local: false,
@@ -1059,11 +1532,16 @@ impl GuiState {
                         fmt_bytes(size_bytes)
                     ),
                 };
+                let pdf_b64 = if size_bytes <= 12 * 1024 * 1024 {
+                    std::fs::read(path).ok().map(|bytes| encode_base64(&bytes))
+                } else {
+                    None
+                };
                 self.attached_media.push(harness_store::MediaAttachment {
                     id: uuid::Uuid::new_v4().to_string(),
                     name: name.clone(),
                     mime_type: "application/pdf".into(),
-                    data_base64: None,
+                    data_base64: pdf_b64,
                     text_content: Some(text_content),
                     size_bytes,
                 });
@@ -1143,7 +1621,9 @@ fn decode_dropped_text(bytes: &[u8]) -> Option<String> {
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return Some(
@@ -1154,7 +1634,9 @@ fn decode_dropped_text(bytes: &[u8]) -> Option<String> {
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return Some(
@@ -1488,5 +1970,119 @@ mod tests {
         assert!(!st.is_busy());
         st.is_generating = true;
         assert!(st.is_busy());
+    }
+
+    #[test]
+    fn workspace_focus_sidebar_and_unified_settings_helpers_work() {
+        let mut st = GuiState::new();
+        assert_eq!(st.sidebar_tab, SidebarTab::Chats);
+        assert_eq!(st.workspace_focus, WorkspaceFocus::Chat);
+        assert!(!st.show_workbench);
+
+        st.toggle_files_sidebar();
+        assert!(st.show_sidebar);
+        assert_eq!(st.sidebar_tab, SidebarTab::Files);
+        st.toggle_files_sidebar();
+        assert_eq!(st.sidebar_tab, SidebarTab::Chats);
+
+        st.toggle_workspace_focus();
+        assert_eq!(st.workspace_focus, WorkspaceFocus::Stage);
+        assert!(st.show_workbench);
+
+        st.close_workbench();
+        assert!(!st.show_workbench);
+        assert_eq!(st.workspace_focus, WorkspaceFocus::Chat);
+
+        st.open_models_settings(ModelsSubTab::Hub);
+        assert!(st.show_settings_modal);
+        assert!(!st.settings_in_hub);
+        assert_eq!(st.settings_tab, SettingsTab::ModelsForge);
+        assert_eq!(st.models_sub_tab, ModelsSubTab::Hub);
+
+        st.open_settings_hub();
+        assert!(st.show_settings_modal);
+        assert!(st.settings_in_hub);
+
+        st.open_settings(SettingsTab::Automations);
+        assert!(st.show_settings_modal);
+        assert!(!st.settings_in_hub);
+        assert_eq!(st.settings_tab, SettingsTab::Automations);
+
+        st.open_extensions_settings(ExtensionsSubTab::Mcp);
+        assert_eq!(st.settings_tab, SettingsTab::Extensions);
+        assert_eq!(st.extensions_sub_tab, ExtensionsSubTab::Mcp);
+
+        st.record_session_nav("s1".into());
+        st.record_session_nav("s2".into());
+        assert_eq!(st.session_history, vec!["s1".to_string(), "s2".to_string()]);
+        assert_eq!(st.nav_idx, 1);
+    }
+
+    #[test]
+    fn classifies_turn_errors_into_structured_actionable_cards() {
+        assert_eq!(
+            classify_turn_error("Strict Local Mode blocked outbound POST request to api.anthropic.com").kind,
+            TurnErrorKind::StrictLocalBlocked
+        );
+        assert_eq!(
+            classify_turn_error("Google Gemini API key is not configured").kind,
+            TurnErrorKind::MissingApiKey("Google Gemini".into())
+        );
+        assert_eq!(
+            classify_turn_error("request (400): exceeds the available context size").kind,
+            TurnErrorKind::ContextOverflow
+        );
+        assert_eq!(
+            classify_turn_error("llama-server CUDA out of memory alloc failed").kind,
+            TurnErrorKind::LocalOomOrCrash
+        );
+        assert_eq!(
+            classify_turn_error("HTTP 429 RESOURCE_EXHAUSTED quota exceeded").kind,
+            TurnErrorKind::RateLimitedOrQuota
+        );
+        assert_eq!(
+            classify_turn_error("llama-server is not installed on this system").kind,
+            TurnErrorKind::LocalEngineMissing
+        );
+        assert_eq!(
+            classify_turn_error("unexpected TLS EOF").kind,
+            TurnErrorKind::Generic
+        );
+    }
+
+    #[test]
+    fn classify_model_vendor_groups_direct_and_openrouter_models() {
+        assert_eq!(
+            classify_model_vendor("anthropic/claude-sonnet-4", ProviderKind::OpenRouter),
+            ("anthropic", "Anthropic")
+        );
+        assert_eq!(
+            classify_model_vendor("claude-opus-4-5", ProviderKind::Anthropic),
+            ("anthropic", "Anthropic")
+        );
+        assert_eq!(
+            classify_model_vendor("openai/gpt-4.1", ProviderKind::OpenRouter),
+            ("openai", "OpenAI")
+        );
+        assert_eq!(
+            classify_model_vendor("google/gemini-2.5-pro", ProviderKind::OpenRouter),
+            ("google", "Google")
+        );
+        assert_eq!(
+            classify_model_vendor("gemini-3-flash-preview", ProviderKind::GoogleGemini),
+            ("google", "Google")
+        );
+        assert_eq!(
+            classify_model_vendor("deepseek/deepseek-r1", ProviderKind::OpenRouter),
+            ("deepseek", "DeepSeek")
+        );
+        assert_eq!(
+            classify_model_vendor("x-ai/grok-3", ProviderKind::OpenRouter),
+            ("xai", "xAI")
+        );
+        assert_eq!(
+            classify_model_vendor("local::qwen3.5:9b", ProviderKind::LocalLlama),
+            ("local", "Local")
+        );
     }
 }

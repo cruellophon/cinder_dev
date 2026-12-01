@@ -50,6 +50,8 @@ jobs:
           path: |
             dist/cinder-macos-intel.zip
             dist/cinder-macos-apple-silicon.zip
+            dist/cinder-macos-intel.dmg
+            dist/cinder-macos-apple-silicon.dmg
 
   build-linux:
     name: Linux Release (x86_64)
@@ -125,7 +127,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
         run: |
-          sha256sum cinder-macos-intel.zip cinder-macos-apple-silicon.zip cinder-linux-x86_64.tar.gz cinder.exe > SHA256SUMS.txt
+          sha256sum cinder-macos-intel.zip cinder-macos-apple-silicon.zip cinder-macos-intel.dmg cinder-macos-apple-silicon.dmg cinder-linux-x86_64.tar.gz cinder.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Extract release notes from CHANGELOG.md
         env:
@@ -166,6 +168,8 @@ jobs:
           files: |
             artifacts/cinder-macos-intel.zip
             artifacts/cinder-macos-apple-silicon.zip
+            artifacts/cinder-macos-intel.dmg
+            artifacts/cinder-macos-apple-silicon.dmg
             artifacts/cinder-linux-x86_64.tar.gz
             artifacts/cinder.exe
             artifacts/SHA256SUMS.txt
