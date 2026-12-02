@@ -840,6 +840,34 @@ pub(crate) async fn sync_openai_compat_models(
     Ok(out)
 }
 
+/// Fetch live OpenRouter account credit balance `(remaining_usd, total_credits_usd)` when
+/// an OpenRouter API key is configured and Hybrid Mode permits outbound requests.
+pub async fn fetch_openrouter_credits(gate: &NetworkGate, api_key: &str) -> Option<(f64, f64)> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let builder = gate
+        .request(
+            Method::GET,
+            "https://openrouter.ai/api/v1/credits",
+            "openrouter_credits_check",
+        )
+        .ok()?;
+    let resp = tokio::time::timeout(Duration::from_secs(3), builder.bearer_auth(trimmed).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let total = val["data"]["total_credits"].as_f64()?;
+    let used = val["data"]["total_usage"].as_f64().unwrap_or(0.0);
+    let rem = (total - used).max(0.0);
+    Some((rem, total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_openrouter_price;

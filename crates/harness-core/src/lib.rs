@@ -10,6 +10,7 @@ pub mod router;
 mod rules;
 pub mod scheduler;
 pub mod skills;
+pub mod step_recovery;
 pub mod subagent;
 mod tool_dispatch;
 mod turn;

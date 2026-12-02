@@ -1,5 +1,6 @@
 mod downloads;
 mod hardware;
+pub mod process_guard;
 mod server;
 mod vault_scan;
 mod vram;

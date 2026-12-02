@@ -1,7 +1,7 @@
 use super::draw_working_dots;
 use crate::markdown::{render_diff, render_resizable_text_box};
 use crate::theme::{
-    badge, ghost_button, request_smooth_anim_repaint, CinderPalette,
+    badge, copy_to_clipboard, ghost_button, request_smooth_anim_repaint, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 
@@ -1044,18 +1044,60 @@ pub(crate) fn render_activity_and_thought_trace(
                                                     ui.add_space(3.0);
                                                 }
                                                 let args_trimmed = tc.arguments_json.trim();
-                                                if !args_trimmed.is_empty() && args_trimmed != "{}"
-                                                {
-                                                    if args_trimmed.chars().count() <= 400 {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(args_trimmed)
-                                                                    .monospace()
-                                                                    .small()
-                                                                    .color(p.muted),
-                                                            )
-                                                            .wrap(),
+                                                let has_args =
+                                                    !args_trimmed.is_empty() && args_trimmed != "{}";
+                                                if has_args {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("Arguments")
+                                                                .small()
+                                                                .strong()
+                                                                .color(p.muted),
                                                         );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ghost_button(
+                                                                    ui,
+                                                                    p,
+                                                                    egui::RichText::new("Copy")
+                                                                        .small()
+                                                                        .color(p.muted),
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    copy_to_clipboard(
+                                                                        ui.ctx(),
+                                                                        args_trimmed,
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(2.0);
+                                                    if args_trimmed.chars().count() <= 400 {
+                                                        Frame::new()
+                                                            .fill(p.bg)
+                                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                                            .corner_radius(CornerRadius::same(5))
+                                                            .inner_margin(Margin::symmetric(8, 5))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(ui.available_width());
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            args_trimmed,
+                                                                        )
+                                                                        .monospace()
+                                                                        .small()
+                                                                        .color(p.muted),
+                                                                    )
+                                                                    .wrap()
+                                                                    .selectable(true),
+                                                                );
+                                                            });
                                                     } else {
                                                         let capped_args: String = args_trimmed
                                                             .chars()
@@ -1076,8 +1118,53 @@ pub(crate) fn render_activity_and_thought_trace(
                                                     }
                                                 }
                                                 if let Some(ref diff) = tc.diff {
+                                                    if has_args {
+                                                        ui.add_space(6.0);
+                                                    }
                                                     render_diff(ui, p, diff, &tc.id);
                                                 } else if !tc.output.trim().is_empty() {
+                                                    if has_args {
+                                                        ui.add_space(6.0);
+                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        let out_hdr = if step_fmt.is_error {
+                                                            "Error"
+                                                        } else {
+                                                            "Output"
+                                                        };
+                                                        ui.label(
+                                                            egui::RichText::new(out_hdr)
+                                                                .small()
+                                                                .strong()
+                                                                .color(if step_fmt.is_error {
+                                                                    p.red
+                                                                } else {
+                                                                    p.muted
+                                                                }),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ghost_button(
+                                                                    ui,
+                                                                    p,
+                                                                    egui::RichText::new("Copy")
+                                                                        .small()
+                                                                        .color(p.muted),
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    copy_to_clipboard(
+                                                                        ui.ctx(),
+                                                                        &tc.output,
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(2.0);
                                                     let capped_out: String =
                                                         tc.output.chars().take(12_000).collect();
                                                     render_resizable_text_box(

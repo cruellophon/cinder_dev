@@ -204,6 +204,28 @@ impl BackendHandle {
         let unread_inbox_count = automation_runs.iter().filter(|r| r.unread).count();
         let vram_history = self.vram_history.read().await.iter().copied().collect();
 
+        // Refresh OpenRouter credit balance in the background (cached 120s, Hybrid mode only)
+        let or_key = snap.settings.api_keys.openrouter_api_key.trim().to_string();
+        if !or_key.is_empty() && self.gate.mode() == harness_net::PrivacyMode::Hybrid {
+            let needs_refresh = self
+                .cached_openrouter_credits
+                .read()
+                .await
+                .as_ref()
+                .map(|(_, _, ts)| ts.elapsed().as_secs() >= 120)
+                .unwrap_or(true);
+            if needs_refresh {
+                if let Some((rem, total)) =
+                    harness_providers::fetch_openrouter_credits(&self.gate, &or_key).await
+                {
+                    *self.cached_openrouter_credits.write().await =
+                        Some((rem, total, std::time::Instant::now()));
+                }
+            }
+        } else if or_key.is_empty() {
+            *self.cached_openrouter_credits.write().await = None;
+        }
+
         let active_session = snap
             .sessions
             .iter()
@@ -303,6 +325,7 @@ impl BackendHandle {
             automation_runs,
             unread_inbox_count,
             vram_history,
+            openrouter_credits: self.cached_openrouter_credits.read().await.as_ref().map(|(r, t, _)| (*r, *t)),
         }
     }
 
@@ -320,34 +343,5 @@ impl BackendHandle {
 }
 
 pub fn estimate_session_cost_usd(session: &Session, catalog: &[ModelCatalogEntry]) -> f64 {
-    let mut total = 0.0f64;
-    for msg in &session.messages {
-        if msg.role != "assistant" {
-            continue;
-        }
-        let Some(ref raw_id) = msg.model_id else {
-            continue;
-        };
-        let stripped = raw_id
-            .strip_prefix("openrouter/")
-            .or_else(|| raw_id.strip_prefix("local::"))
-            .unwrap_or(raw_id.as_str());
-        let matched = catalog.iter().find(|c| {
-            c.id.eq_ignore_ascii_case(raw_id)
-                || c.id.eq_ignore_ascii_case(stripped)
-                || c.id
-                    .strip_prefix("openrouter/")
-                    .is_some_and(|s| s.eq_ignore_ascii_case(stripped))
-        });
-        let Some(entry) = matched else {
-            continue;
-        };
-        let p_in = entry.prompt_price_per_token.unwrap_or(0.0);
-        let p_out = entry.completion_price_per_token.unwrap_or(0.0);
-        if p_in > 0.0 || p_out > 0.0 {
-            total += (msg.prompt_tokens.unwrap_or(0) as f64) * p_in
-                + (msg.completion_tokens.unwrap_or(0) as f64) * p_out;
-        }
-    }
-    total
+    harness_store::estimate_session_cost_usd(session, catalog)
 }

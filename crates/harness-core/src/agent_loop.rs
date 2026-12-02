@@ -356,13 +356,18 @@ pub(crate) async fn run_agent_loop(
             }
         }
 
+        let step_max_tokens = crate::step_recovery::recommended_output_max_tokens(
+            &active_model_id,
+            snapshot.settings.local_ctx_size,
+            current_mode != AgentMode::Chat,
+        );
         let req = CompletionRequest {
             model_id: active_model_id.clone(),
             system_prompt: current_sys_prompt.clone(),
             messages: history.clone(),
             tools: current_specs.clone(),
             enable_thinking,
-            max_tokens: 4096,
+            max_tokens: step_max_tokens,
             temperature: 0.25,
         };
 
@@ -425,20 +430,12 @@ pub(crate) async fn run_agent_loop(
                     messages: history.clone(),
                     tools: current_specs.clone(),
                     enable_thinking,
-                    max_tokens: 4096,
+                    max_tokens: step_max_tokens,
                     temperature: 0.25,
                 };
                 complete_cancellable_interactive(ctx, retry_req).await
             }
-            Err(e)
-                if {
-                    let low = e.to_string().to_ascii_lowercase();
-                    low.contains("error decoding response body")
-                        || low.contains("unexpected eof")
-                        || low.contains("connection reset")
-                        || low.contains("incomplete message")
-                } =>
-            {
+            Err(e) if crate::step_recovery::is_transient_stream_decode_error(&e.to_string()) => {
                 tracing::warn!(
                     error = %e,
                     model = %active_model_id,
@@ -465,7 +462,7 @@ pub(crate) async fn run_agent_loop(
                     messages: history.clone(),
                     tools: current_specs.clone(),
                     enable_thinking,
-                    max_tokens: 4096,
+                    max_tokens: step_max_tokens,
                     temperature: 0.25,
                 };
                 complete_cancellable_interactive(ctx, retry_req).await
@@ -484,15 +481,11 @@ pub(crate) async fn run_agent_loop(
                     || total_prompt > 0
                     || total_completion > 0;
                 if has_progress {
-                    let err_callout = format!(
-                        "> [!WARNING]\n> **Request failed ({active_model_id})**\n>\n> {e}"
+                    crate::step_recovery::append_preserved_error_callout(
+                        &mut final_content,
+                        &active_model_id,
+                        &e.to_string(),
                     );
-                    if final_content.trim().is_empty() {
-                        final_content = err_callout;
-                    } else {
-                        final_content =
-                            format!("{}\n\n{err_callout}", final_content.trim_end());
-                    }
                     mode_phases.push(OrchestratorPhaseRecord {
                         phase: "error-preserved".into(),
                         model_id: active_model_id.clone(),
@@ -1468,10 +1461,13 @@ pub(crate) async fn run_agent_loop(
                         || low_err.contains("invalid argument")
                     {
                         schema_repair_retries += 1;
-                        exec_res.output.push_str(&format!(
-                            "\n\n[Schema Repair Hint ({schema_repair_retries}/2): Retry `{}` with valid JSON matching schema: {}]",
-                            tc.name, spec.parameters_schema
-                        ));
+                        exec_res.output.push_str(
+                            &crate::step_recovery::format_schema_repair_hint(
+                                &tc.name,
+                                &spec.parameters_schema,
+                                schema_repair_retries,
+                            ),
+                        );
                     }
                 }
             }

@@ -118,6 +118,8 @@ pub struct UiSnapshot {
     pub automation_runs: Vec<AutomationRunRecord>,
     pub unread_inbox_count: usize,
     pub vram_history: Vec<u64>,
+    /// Cached OpenRouter account credit balance `(remaining_usd, total_credits_usd)`.
+    pub openrouter_credits: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -236,6 +238,7 @@ pub struct BackendHandle {
     cached_vault: tokio::sync::RwLock<Option<Arc<VaultIndex>>>,
     cached_local_models: tokio::sync::RwLock<Option<CachedLocalModelsEntry>>,
     cached_ws_scan: tokio::sync::RwLock<Option<CachedWorkspaceScanEntry>>,
+    cached_openrouter_credits: tokio::sync::RwLock<Option<(f64, f64, std::time::Instant)>>,
     vram_history: tokio::sync::RwLock<VecDeque<u64>>,
     scheduler_lock: tokio::sync::Mutex<()>,
     tx: Sender<BackendEvent>,
@@ -274,6 +277,7 @@ impl BackendHandle {
             cached_vault: tokio::sync::RwLock::new(None),
             cached_local_models: tokio::sync::RwLock::new(None),
             cached_ws_scan: tokio::sync::RwLock::new(None),
+            cached_openrouter_credits: tokio::sync::RwLock::new(None),
             vram_history: tokio::sync::RwLock::new(VecDeque::with_capacity(64)),
             scheduler_lock: tokio::sync::Mutex::new(()),
             tx,
@@ -531,6 +535,7 @@ impl BackendHandle {
             cached_vault: tokio::sync::RwLock::new(None),
             cached_local_models: tokio::sync::RwLock::new(None),
             cached_ws_scan: tokio::sync::RwLock::new(None),
+            cached_openrouter_credits: tokio::sync::RwLock::new(None),
             vram_history: tokio::sync::RwLock::new(VecDeque::with_capacity(64)),
             scheduler_lock: tokio::sync::Mutex::new(()),
             tx,

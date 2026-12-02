@@ -314,6 +314,11 @@ pub async fn run_orchestrator_turn(
             )
             .await;
 
+        let plan_max_tokens = crate::step_recovery::recommended_output_max_tokens(
+            &planner_model,
+            snapshot.settings.local_ctx_size,
+            false,
+        );
         let req = CompletionRequest {
             model_id: planner_model.clone(),
             system_prompt: plan_sys.clone(),
@@ -324,10 +329,42 @@ pub async fn run_orchestrator_turn(
                 plan_specs.clone()
             },
             enable_thinking: plan_thinking,
-            max_tokens: 3072,
+            max_tokens: plan_max_tokens,
             temperature: 0.2,
         };
-        let Some(resp) = complete_cancellable(ctx, req).await? else {
+        let plan_res = match complete_cancellable(ctx, req).await {
+            Ok(v) => Ok(v),
+            Err(e) if crate::step_recovery::is_transient_stream_decode_error(&e.to_string()) => {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let retry_req = CompletionRequest {
+                    model_id: planner_model.clone(),
+                    system_prompt: plan_sys.clone(),
+                    messages: plan_history.clone(),
+                    tools: if step == 3 {
+                        Vec::new()
+                    } else {
+                        plan_specs.clone()
+                    },
+                    enable_thinking: plan_thinking,
+                    max_tokens: plan_max_tokens,
+                    temperature: 0.2,
+                };
+                complete_cancellable(ctx, retry_req).await
+            }
+            Err(e) => Err(e),
+        };
+        let Some(resp) = (match plan_res {
+            Ok(v) => v,
+            Err(e) if step > 0 || !all_tools.is_empty() || !accumulated_thoughts.is_empty() => {
+                crate::step_recovery::append_preserved_error_callout(
+                    &mut planner_notes,
+                    &planner_model,
+                    &e.to_string(),
+                );
+                break;
+            }
+            Err(e) => return Err(e),
+        }) else {
             planner_notes = "[Generation stopped by user]".into();
             break;
         };
@@ -846,16 +883,50 @@ pub async fn run_orchestrator_turn(
             )
             .await;
 
+        let exec_max_tokens = crate::step_recovery::recommended_output_max_tokens(
+            &executor_model,
+            snapshot.settings.local_ctx_size,
+            true,
+        );
         let req = CompletionRequest {
             model_id: executor_model.clone(),
             system_prompt: exec_sys.clone(),
             messages: exec_history.clone(),
             tools: exec_specs.clone(),
             enable_thinking: exec_thinking,
-            max_tokens: 4096,
+            max_tokens: exec_max_tokens,
             temperature: 0.2,
         };
-        let Some(resp) = complete_cancellable(ctx, req).await? else {
+        let exec_res = match complete_cancellable(ctx, req).await {
+            Ok(v) => Ok(v),
+            Err(e) if crate::step_recovery::is_transient_stream_decode_error(&e.to_string()) => {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let retry_req = CompletionRequest {
+                    model_id: executor_model.clone(),
+                    system_prompt: exec_sys.clone(),
+                    messages: exec_history.clone(),
+                    tools: exec_specs.clone(),
+                    enable_thinking: exec_thinking,
+                    max_tokens: exec_max_tokens,
+                    temperature: 0.2,
+                };
+                complete_cancellable(ctx, retry_req).await
+            }
+            Err(e) => Err(e),
+        };
+        let Some(resp) = (match exec_res {
+            Ok(v) => v,
+            Err(e) if step > 0 || !all_tools.is_empty() || !accumulated_thoughts.is_empty() => {
+                crate::step_recovery::append_preserved_error_callout(
+                    &mut exec_content,
+                    &executor_model,
+                    &e.to_string(),
+                );
+                completed_cleanly = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }) else {
             exec_content = "[Generation stopped by user]".into();
             completed_cleanly = true;
             break;

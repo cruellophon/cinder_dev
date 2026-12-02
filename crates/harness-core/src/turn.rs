@@ -320,24 +320,10 @@ pub async fn run_turn_with_routing(
         .iter()
         .find(|s| s.id == session_id)
         .map(|sess| {
-            let mut cost = 0.0_f64;
-            let mut toks = 0_u64;
-            for m in &sess.messages {
-                let p_tok = m.prompt_tokens.unwrap_or(0);
-                let c_tok = m.completion_tokens.unwrap_or(0);
-                toks = toks.saturating_add(p_tok).saturating_add(c_tok);
-                if let Some(mid) = m.model_id.as_deref() {
-                    if let Some(entry) = catalog.iter().find(|c| c.id == mid) {
-                        if let Some(pp) = entry.prompt_price_per_token {
-                            cost += (p_tok as f64) * pp;
-                        }
-                        if let Some(cp) = entry.completion_price_per_token {
-                            cost += (c_tok as f64) * cp;
-                        }
-                    }
-                }
-            }
-            (cost, toks)
+            (
+                harness_store::estimate_session_cost_usd(sess, &catalog),
+                harness_store::estimate_session_total_tokens(sess),
+            )
         })
         .unwrap_or((0.0, 0));
 

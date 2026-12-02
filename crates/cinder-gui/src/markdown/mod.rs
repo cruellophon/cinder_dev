@@ -2111,7 +2111,12 @@ pub fn render_resizable_text_box(
     min_h: f32,
     max_h: f32,
 ) {
-    let line_count = text.lines().count().max(1);
+    let est_wrap_cols = ((ui.available_width() - 24.0) / 6.8).max(40.0) as usize;
+    let line_count = text
+        .lines()
+        .map(|l| l.chars().count().div_ceil(est_wrap_cols).max(1))
+        .sum::<usize>()
+        .max(1);
     let (default_h, natural_h) = code_box_default_height(line_count, 11.5, default_cap, min_h, max_h);
     let size_id = ui.make_persistent_id(("resiz_txt_box", id_key));
     let (mut cur_h, mut user_resized) = ui
@@ -2119,18 +2124,37 @@ pub fn render_resizable_text_box(
         .unwrap_or((default_h, false));
     cur_h = cur_h.clamp(min_h, max_h);
 
-    let mut scroll = egui::ScrollArea::both()
-        .id_salt(("resiz_txt_scroll", id_key))
-        .max_height(cur_h);
-    if user_resized {
-        scroll = scroll.min_scrolled_height(cur_h);
-    }
-    scroll.show(ui, |ui| {
-        if user_resized {
-            ui.set_min_height((cur_h - 6.0).max(32.0));
-        }
-        ui.add(egui::Label::new(egui::RichText::new(text).monospace().small()).selectable(true));
-    });
+    Frame::new()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(("resiz_txt_scroll", id_key))
+                .animated(false)
+                .auto_shrink([false, true])
+                .max_height(cur_h);
+            if user_resized {
+                scroll = scroll.min_scrolled_height(cur_h);
+            }
+            scroll.show(ui, |ui| {
+                if user_resized {
+                    ui.set_min_height((cur_h - 6.0).max(32.0));
+                }
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .monospace()
+                            .size((p.code_font_size - 1.0).max(10.5))
+                            .color(p.text),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            });
+        });
 
     if natural_h > default_h + 8.0 || line_count >= 3 || user_resized {
         render_vertical_resize_handle(

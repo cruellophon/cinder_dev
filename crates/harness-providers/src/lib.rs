@@ -6,7 +6,7 @@ mod openai_compat;
 
 pub(crate) use anthropic::complete_anthropic;
 pub use discovery::{
-    evaluate_openrouter_account_has_credits, is_openrouter_model_free,
+    evaluate_openrouter_account_has_credits, fetch_openrouter_credits, is_openrouter_model_free,
     is_unsupported_openrouter_chat_model, openrouter_model_priority_rank,
     probe_gemini_model_live, sync_google_models, verify_and_discover_provider_models,
     ProviderVerifyStatus,

@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use theme::{
-    apply_palette, badge, draw_cinder_flame, floating_drawer_frame, install_system_fonts,
+    apply_palette, draw_cinder_flame, floating_drawer_frame, install_system_fonts,
     paint_spatial_ambient_glow, underline_tab, CinderPalette,
 };
 
@@ -1013,7 +1013,7 @@ impl eframe::App for CinderApp {
                 sidebar::render_topbar(ctx, ui, &mut self.state, &self.backend, &p);
             });
 
-        if self.state.show_settings_modal {
+        if self.state.show_settings_modal && !self.state.detached_settings {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
                 .show(ctx, |ui| {
@@ -1061,7 +1061,7 @@ impl eframe::App for CinderApp {
             // Spatial Primary Canvas (Zen Chat center OR Stage floating drawer)
             match self.state.workspace_focus {
                 WorkspaceFocus::Chat => {
-                    if self.state.show_workbench {
+                    if self.state.show_workbench && !self.state.detached_stage {
                         let max_wb_w = (ctx.screen_rect().width() * 0.58).max(460.0);
                         let wb_resp = egui::SidePanel::right("cinder_workbench_stage")
                             .resizable(true)
@@ -1215,6 +1215,90 @@ impl eframe::App for CinderApp {
                 } else if ctx.input(|i| !i.pointer.any_down()) {
                     self.state.dragging_explorer_item = None;
                 }
+            }
+        }
+
+        // Unified Telemetry Dashboard drawer (docked)
+        chat::token_monitor::render_dashboard_drawer(ctx, &mut self.state, &self.backend, &p);
+
+        // Detached native OS windows sharing Cinder's exact frameless spatial chrome
+        if self.state.detached_stage {
+            let mut dock_now = false;
+            render_detached_window_shell(
+                ctx,
+                egui::ViewportId::from_hash_of("cinder_detached_stage"),
+                "Workbench Stage",
+                [920.0, 740.0],
+                [520.0, 400.0],
+                &p,
+                &mut dock_now,
+                |vctx, ui| {
+                    render_coding_stage(vctx, ui, &mut self.state, &self.backend, &p);
+                },
+            );
+            if dock_now {
+                self.state.dock_stage();
+            }
+        }
+        if self.state.detached_settings {
+            let mut dock_now = false;
+            render_detached_window_shell(
+                ctx,
+                egui::ViewportId::from_hash_of("cinder_detached_settings"),
+                "Control Hub & Model Forge",
+                [1040.0, 760.0],
+                [640.0, 480.0],
+                &p,
+                &mut dock_now,
+                |vctx, ui| {
+                    settings::render_settings_content(
+                        vctx,
+                        ui,
+                        &mut self.state,
+                        &self.backend,
+                        &p,
+                    );
+                },
+            );
+            if dock_now {
+                self.state.dock_settings();
+            }
+        }
+        if self.state.detached_monitor {
+            let mut dock_now = false;
+            if let Some(snap) = self.state.snap.clone() {
+                render_detached_window_shell(
+                    ctx,
+                    egui::ViewportId::from_hash_of("cinder_detached_monitor"),
+                    "Telemetry Dashboard",
+                    [440.0, 620.0],
+                    [360.0, 420.0],
+                    &p,
+                    &mut dock_now,
+                    |_vctx, ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("detached_dashboard_scroll")
+                            .animated(false)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                Frame::new()
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        chat::token_monitor::render_dashboard_cards(
+                                            ui,
+                                            &mut self.state,
+                                            &self.backend,
+                                            &snap,
+                                            &p,
+                                            true,
+                                        );
+                                    });
+                            });
+                    },
+                );
+            }
+            if dock_now {
+                self.state.dock_monitor();
             }
         }
 
@@ -1434,7 +1518,10 @@ fn render_coding_stage(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, p, Icon::Close, false, "Close Stage (Ctrl+E)").clicked() {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if !state.detached_stage
+                        && icon_button(ui, p, Icon::Close, false, "Close Stage (Ctrl+E)").clicked()
+                    {
                         state.close_workbench();
                     }
                     if icon_button(
@@ -1451,47 +1538,52 @@ fn render_coding_stage(
                             state.stage_tab = StageTab::Editor;
                         }
                     }
-                    if state.workspace_focus == WorkspaceFocus::Stage {
-                        if theme::ghost_button(
+                    if !state.detached_stage
+                        && icon_button(
                             ui,
                             p,
-                            egui::RichText::new("Dock").small().color(p.muted),
+                            Icon::PopOut,
+                            false,
+                            "Pop Out Stage into its own OS window",
                         )
-                        .on_hover_text("Return Chat to center canvas (Ctrl+Shift+W)")
+                        .clicked()
+                    {
+                        state.detach_stage();
+                    }
+                    if !state.detached_stage {
+                        let is_focused_stage = state.workspace_focus == WorkspaceFocus::Stage;
+                        let focus_tip = if is_focused_stage {
+                            "Return Chat to center canvas (Ctrl+Shift+W)"
+                        } else {
+                            "Promote Stage to center canvas (Ctrl+Shift+W)"
+                        };
+                        if icon_button(
+                            ui,
+                            p,
+                            Icon::WindowMaximize,
+                            is_focused_stage,
+                            focus_tip,
+                        )
                         .clicked()
                         {
                             state.toggle_workspace_focus();
                         }
-                        if theme::ghost_button(
-                            ui,
-                            p,
-                            egui::RichText::new(if state.dock_chat_when_stage_focused {
-                                "Hide Chat"
-                            } else {
-                                "Show Chat"
-                            })
-                            .small()
-                            .color(p.accent_hot),
-                        )
-                        .on_hover_text("Toggle docked Chat side pane")
-                        .clicked()
+                        if is_focused_stage
+                            && icon_button(
+                                ui,
+                                p,
+                                Icon::PanelRight,
+                                state.dock_chat_when_stage_focused,
+                                if state.dock_chat_when_stage_focused {
+                                    "Hide docked Chat side pane"
+                                } else {
+                                    "Show docked Chat side pane"
+                                },
+                            )
+                            .clicked()
                         {
                             state.dock_chat_when_stage_focused =
                                 !state.dock_chat_when_stage_focused;
-                        }
-                    } else if theme::ghost_button(
-                        ui,
-                        p,
-                        egui::RichText::new("Expand").small().color(p.muted),
-                    )
-                    .on_hover_text("Promote Stage to center canvas (Ctrl+Shift+W)")
-                    .clicked()
-                    {
-                        state.toggle_workspace_focus();
-                    }
-                    if let Some(ref snap) = state.snap {
-                        if snap.server_status.running {
-                            badge(ui, "VRAM Live", p.green, p.bg_card);
                         }
                     }
                 });
@@ -1510,6 +1602,148 @@ fn render_coding_stage(
             }
             StageTab::Graph => graph::render_graph_view(ctx, ui, state, backend, p),
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_detached_window_shell(
+    ctx: &egui::Context,
+    vp_id: egui::ViewportId,
+    title: &str,
+    init_size: [f32; 2],
+    min_size: [f32; 2],
+    p: &CinderPalette,
+    dock_requested: &mut bool,
+    mut body: impl FnMut(&egui::Context, &mut egui::Ui),
+) {
+    let builder = egui::ViewportBuilder::default()
+        .with_title(format!("Cinder — {title}"))
+        .with_inner_size(init_size)
+        .with_min_inner_size(min_size);
+    #[cfg(target_os = "macos")]
+    let mut builder = builder
+        .with_decorations(true)
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false);
+    #[cfg(not(target_os = "macos"))]
+    let mut builder = builder.with_decorations(false).with_transparent(false);
+    if let Some(icon) = load_cinder_icon_data() {
+        builder = builder.with_icon(Arc::new(icon));
+    }
+
+    ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+        apply_palette(vctx, p);
+        if vctx.input(|i| i.viewport().close_requested()) {
+            *dock_requested = true;
+            return;
+        }
+        let screen = vctx.screen_rect();
+        // Paint the exact same spatial background & ambient ember glow as the main window
+        let bg_painter = vctx.layer_painter(egui::LayerId::background());
+        bg_painter.rect_filled(screen, CornerRadius::ZERO, p.bg);
+        paint_spatial_ambient_glow(&bg_painter, screen, p);
+
+        // Matching draggable frameless spatial titlebar
+        egui::TopBottomPanel::top(egui::Id::new(("detached_topbar", vp_id)))
+            .exact_height(42.0)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::symmetric(12, 6)),
+            )
+            .show(vctx, |ui| {
+                let bar_rect = ui.max_rect();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    #[cfg(target_os = "macos")]
+                    ui.add_space(68.0);
+                    let (orb_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    draw_cinder_flame(ui.painter(), orb_rect.center(), 7.5, p);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .strong()
+                            .size(p.base_font_size)
+                            .color(p.text),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            if icon_button(ui, p, Icon::Close, false, "Close & Dock Window")
+                                .clicked()
+                            {
+                                *dock_requested = true;
+                            }
+                            let is_max =
+                                vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            if icon_button(
+                                ui,
+                                p,
+                                Icon::WindowMaximize,
+                                is_max,
+                                if is_max { "Restore" } else { "Maximize" },
+                            )
+                            .clicked()
+                            {
+                                vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                            }
+                            if icon_button(ui, p, Icon::WindowMinimize, false, "Minimize")
+                                .clicked()
+                            {
+                                vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            ui.add_space(4.0);
+                        }
+                        if theme::secondary_button(ui, p, "Dock")
+                            .on_hover_text("Dock back into the main Cinder window")
+                            .clicked()
+                        {
+                            *dock_requested = true;
+                        }
+                    });
+                });
+
+                // Drag empty titlebar space to move the window; double-click to toggle maximize
+                let drag_resp = ui.interact(
+                    bar_rect.shrink2(egui::vec2(140.0, 0.0)),
+                    ui.make_persistent_id(("detached_drag", vp_id)),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    let is_max = vctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 10,
+                        top: 0,
+                        bottom: 10,
+                    }),
+            )
+            .show(vctx, |ui| {
+                floating_drawer_frame(p).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    body(vctx, ui);
+                });
+            });
+
+        #[cfg(not(target_os = "macos"))]
+        handle_frameless_resize_edges(vctx, p);
+    });
 }
 
 fn handle_frameless_resize_edges(ctx: &egui::Context, p: &CinderPalette) {

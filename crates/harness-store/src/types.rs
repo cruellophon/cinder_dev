@@ -69,6 +69,52 @@ impl ModelCatalogEntry {
     }
 }
 
+/// Canonical per-session USD spend estimator shared across the Token Monitor, session sidebar,
+/// and hard spend-cap enforcement so UI and backend always agree to the exact cent.
+pub fn estimate_session_cost_usd(session: &Session, catalog: &[ModelCatalogEntry]) -> f64 {
+    let mut total = 0.0f64;
+    for msg in &session.messages {
+        if msg.role != "assistant" {
+            continue;
+        }
+        let Some(ref raw_id) = msg.model_id else {
+            continue;
+        };
+        let stripped = raw_id
+            .strip_prefix("openrouter/")
+            .or_else(|| raw_id.strip_prefix("local::"))
+            .unwrap_or(raw_id.as_str());
+        let matched = catalog.iter().find(|c| {
+            c.id.eq_ignore_ascii_case(raw_id)
+                || c.id.eq_ignore_ascii_case(stripped)
+                || c.id
+                    .strip_prefix("openrouter/")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(stripped))
+        });
+        let Some(entry) = matched else {
+            continue;
+        };
+        let p_in = entry.prompt_price_per_token.unwrap_or(0.0);
+        let p_out = entry.completion_price_per_token.unwrap_or(0.0);
+        if p_in > 0.0 || p_out > 0.0 {
+            total += (msg.prompt_tokens.unwrap_or(0) as f64) * p_in
+                + (msg.completion_tokens.unwrap_or(0) as f64) * p_out;
+        }
+    }
+    total
+}
+
+/// Sum total prompt + completion tokens across all messages in a session.
+pub fn estimate_session_total_tokens(session: &Session) -> u64 {
+    session
+        .messages
+        .iter()
+        .fold(0u64, |acc, m| {
+            acc.saturating_add(m.prompt_tokens.unwrap_or(0))
+                .saturating_add(m.completion_tokens.unwrap_or(0))
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenEvent {
     pub timestamp: DateTime<Utc>,
@@ -900,5 +946,89 @@ mod tests {
         assert_eq!(ui.chat_width, "standard");
         assert_eq!(ui.ambient_glow, "subtle");
         assert_eq!(ui.corner_style, "rounded");
+    }
+
+    #[test]
+    fn canonical_session_cost_and_paid_model_detection_work() {
+        let catalog = vec![
+            ModelCatalogEntry {
+                id: "openai/gpt-4o".into(),
+                display_name: "GPT-4o".into(),
+                provider: ProviderKind::OpenRouter,
+                context_window: 128_000,
+                supports_thinking: false,
+                supports_tools: true,
+                supports_vision: true,
+                tier_note: String::new(),
+                quota_limit: None,
+                reachable: true,
+                reachability_reason: String::new(),
+                antigravity_alias: None,
+                requires_payment: false,
+                prompt_price_per_token: Some(0.0000025),
+                completion_price_per_token: Some(0.00001),
+            },
+            ModelCatalogEntry {
+                id: "google/gemini-2.0-flash:free".into(),
+                display_name: "Gemini Free".into(),
+                provider: ProviderKind::OpenRouter,
+                context_window: 128_000,
+                supports_thinking: false,
+                supports_tools: true,
+                supports_vision: true,
+                tier_note: String::new(),
+                quota_limit: None,
+                reachable: true,
+                reachability_reason: String::new(),
+                antigravity_alias: None,
+                requires_payment: false,
+                prompt_price_per_token: Some(0.0),
+                completion_price_per_token: Some(0.0),
+            },
+        ];
+        assert!(catalog[0].is_paid_model());
+        assert!(!catalog[1].is_paid_model());
+
+        let sess = Session {
+            id: "s1".into(),
+            title: "Test".into(),
+            workspace_path: String::new(),
+            mode: AgentMode::Chat,
+            checkpoints: Vec::new(),
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                role: "assistant".into(),
+                content: "ok".into(),
+                thinking: None,
+                model_id: Some("openrouter/openai/gpt-4o".into()),
+                latency_ms: Some(100),
+                prompt_tokens: Some(100_000),
+                completion_tokens: Some(10_000),
+                tool_calls: Vec::new(),
+                compare_partner: None,
+                checkpoint_id: None,
+                plan_artifact: None,
+                orchestrator_phases: Vec::new(),
+                attached_files: Vec::new(),
+                attachments: Vec::new(),
+                artifact_id: None,
+                fallback_from_model_id: None,
+                fallback_reason: None,
+                created_at: Utc::now(),
+            }],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            active_plan: None,
+            pending_question: None,
+            pending_approval: None,
+            pending_fallback: None,
+            artifacts: Vec::new(),
+            pinned: false,
+            archived: false,
+        };
+        let cost = estimate_session_cost_usd(&sess, &catalog);
+        // 100k * 2.5e-6 = 0.25, 10k * 1e-5 = 0.10 => 0.35
+        assert!((cost - 0.35).abs() < 1e-9, "unexpected cost: {cost}");
+        assert_eq!(estimate_session_total_tokens(&sess), 110_000);
     }
 }

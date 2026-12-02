@@ -44,6 +44,7 @@ pub enum Icon {
     Play,
     WindowMinimize,
     WindowMaximize,
+    PopOut,
 }
 
 pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -419,6 +420,20 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
                 egui::StrokeKind::Middle,
             );
+        }
+        Icon::PopOut => {
+            // Open frame (bottom-left) + crisp diagonal pop-out arrow (top-right)
+            let frame_pts = vec![
+                p(-0.04, -0.32),
+                p(-0.32, -0.32),
+                p(-0.32, 0.32),
+                p(0.32, 0.32),
+                p(0.32, 0.04),
+            ];
+            painter.add(egui::Shape::line(frame_pts, stroke));
+            painter.line_segment([p(-0.06, 0.06), p(0.32, -0.32)], stroke);
+            let head = vec![p(0.08, -0.32), p(0.32, -0.32), p(0.32, -0.08)];
+            painter.add(egui::Shape::line(head, stroke));
         }
     }
 }

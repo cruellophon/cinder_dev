@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-app"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "cinder-gui",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cinder-gui"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "harness-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "harness-models"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "harness-net"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "harness-providers"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "harness-store"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "harness-tools"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "chrono",

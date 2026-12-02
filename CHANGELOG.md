@@ -4,6 +4,26 @@ All notable changes to **Cinder** are documented in this file.
 
 ---
 
+## [0.11.1] — Unified Dashboard, Detachable Windows & Reliability — 2026-12-02
+
+### Multi-Window & Unified Telemetry Dashboard
+- **Unified 4-Card Telemetry Dashboard (`cinder-gui/src/chat/token_monitor.rs`):** Merged the duplicate *System & Forge Telemetry* and *Token & Context Monitor* popovers into one docked top-right Dashboard (Context Window, Token Ledger & OpenRouter Credits/Budget, GPU/VRAM Sparkline & Local Engine, Network Gate & Cloud Quotas).
+- **Frameless Detachable OS Windows (`cinder-gui/src/lib.rs`):** Added native multi-viewport pop-out / dock-back support for **Workbench Stage**, **Control Hub & Model Forge**, and **Telemetry Dashboard**, all sharing Cinder's frameless spatial chrome (`paint_spatial_ambient_glow`, draggable titlebar, `Dock`/min/max/close controls, 8-edge resize handles, and embedded `.ico`).
+- **Chrome Declutter & Collision Fixes:** Removed duplicate sidebar `Hybrid`, topbar `Focus Stage`, and Stage `VRAM Live` badges; replaced text-heavy Stage header controls with compact vector icons (`Icon::PopOut`, `Icon::WindowMaximize`, `Icon::PanelRight`, `Icon::Terminal`, `Icon::Close`); suppressed message hover toolbars while overlays/Dashboard are open; fixed `Shift+Enter` newline handling (`!modifiers.any()`) and disabled scroll spring overshoot (`.animated(false)`) across chat, trace, editor, and terminal scroll areas.
+
+### Stability, Local Engine & Tool-Call Reliability
+- **Win32 Job Object & Orphan `llama-server` Reaper (`harness-models/src/process_guard.rs`):** Bound managed `llama-server.exe` instances to `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `kill_on_drop(true)` and added automatic orphan reaping on launch/unload so crashed runs never leak zombie GPU processes. Capped focused animation repaints to ~15 Hz (`66ms`) to prevent OpenGL `SwapBuffers` from blocking behind 100%-utilized local GPU inference (`AppHangB1`).
+- **Stream Decode Recovery & Full Turn Step Preservation (`harness-providers`, `harness-core/src/step_recovery.rs`):** Salvaged partial streams on premature HTTP chunk/EOF decode drops, added transient step retry, preserved full tool traces/thoughts/token counts/checkpoints on mid-turn errors in both Agent and Orchestrator loops, and defaulted concluded turns to showing all steps.
+- **Adaptive `max_tokens` & Path-First `write_file` Hints:** Replaced flat `4096` output caps with model/context-aware budgets (up to `16,384` for cloud write steps) and path-first schema repair hints; added labeled **Arguments** / **Output / Error** headers with 1-click Copy inside expanded trace cards.
+
+### Outsourcing & OpenRouter Budget Controls
+- **Explicit Sub-Agent & Outsource Pins (`harness-store`, `harness-core`, `cinder-gui/src/settings/`):** Added per-role model pickers for **Research Sub-Agent**, **Expert Sub-Agent**, and **Cloud Outsource Target**, plus **Free / local outsourcing only**, **Hard session spend cap (USD)**, **Session token budget**, canonical `harness_store::estimate_session_cost_usd`, and live cached OpenRouter credit balance (`fetch_openrouter_credits`).
+
+### Refactoring & Tests
+- Split `chat/composer.rs` (`composer_widgets.rs`, `token_monitor.rs`), `theme.rs` (`theme/{mod,palette,fonts}.rs`), `sidebar.rs` (`sidebar/{mod,topbar}.rs`), `harness-models/src/server.rs` (`process_guard.rs`), and `harness-core` (`step_recovery.rs`), with regression tests covering `Shift+Enter`, `step_recovery`, canonical spend estimation, failed `write_file` traces, and multi-viewport dock/undock transitions.
+
+---
+
 ## [0.11.0] — Polish, Speed & Ergonomics — 2026-12-02
 
 ### Architecture & Performance

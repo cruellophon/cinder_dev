@@ -437,12 +437,12 @@ pub fn tool_specs(mode: AgentMode, allow_web: bool) -> Vec<ToolSpec> {
     ) {
         specs.push(ToolSpec {
             name: "write_file".into(),
-            description: "Create or overwrite a file inside the workspace (creates checkpoint & unified diff).".into(),
+            description: "Create or overwrite a file inside the workspace (creates checkpoint & unified diff). Always put 'path' FIRST in JSON arguments before 'content'; keep initial files concise and expand large files incrementally with edit_file.".into(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "content": { "type": "string" }
+                    "path": { "type": "string", "description": "Workspace-relative file path (emit this key FIRST)." },
+                    "content": { "type": "string", "description": "Full UTF-8 file contents." }
                 },
                 "required": ["path", "content"]
             }),

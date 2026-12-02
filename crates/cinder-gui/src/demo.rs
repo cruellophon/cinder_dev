@@ -553,5 +553,6 @@ pub fn build_demo_snapshot(preset: DemoPreset, theme: &str) -> crate::backend::U
         automation_runs: Vec::new(),
         unread_inbox_count: 0,
         vram_history: vec![3900, 4100, 4250, 4300],
+        openrouter_credits: None,
     }
 }

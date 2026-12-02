@@ -595,6 +595,7 @@ fn render_terminal_drawer(
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .id_salt("term_output_scroll")
+                .animated(false)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.label(
@@ -618,6 +619,7 @@ fn render_markdown_reading_pane(
     let fm = harness_tools::vault::parse_frontmatter_and_body(&txt);
     egui::ScrollArea::vertical()
         .id_salt(("ed_md_prev", rel_path))
+        .animated(false)
         .show(ui, |ui| {
             if !fm.properties.is_empty() || !fm.tags.is_empty() {
                 Frame::new()
@@ -782,6 +784,7 @@ fn render_code_text_edit_with_gutter(
     };
     scroll_area
         .id_salt(scroll_salt)
+        .animated(false)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {

@@ -1,4 +1,4 @@
-# Cinder (v0.11.0)
+# Cinder (v0.11.1)
 
 > A local-first, 100% pure-Rust desktop agentic IDE, Obsidian-compatible Knowledge Vault, and GGUF model forge powered by a native `eframe` / `egui` GPU frontend (`cinder-gui`) and modular backend crates — zero Electron, zero WebView bloat, and strict network privacy controls.
 

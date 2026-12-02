@@ -1,5 +1,7 @@
 mod bubble;
 mod composer;
+mod composer_widgets;
+pub(crate) mod token_monitor;
 mod trace;
 
 use bubble::render_chat_message_list;
@@ -1706,6 +1708,60 @@ mod tests {
         assert_eq!(
             composer_return_key_shortcut(),
             egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)
+        );
+
+        // Failed write_file without a path must render "Failed write" and omit rel_path_to_open
+        let failed_tc = harness_store::ToolCallRecord {
+            id: "tc_fail".into(),
+            name: "write_file".into(),
+            arguments_json: r#"{"raw":"truncated"}"#.into(),
+            status: "error".into(),
+            output: "Tool error (write_file): truncated".into(),
+            diff: None,
+            file_path: None,
+            risk_tier: None,
+            subagent_summary: None,
+            subagent_model: None,
+        };
+        let p = CinderPalette::from_ui(&harness_store::UiCustomization::default());
+        let fmt_fail = format_antigravity_tool_step(&failed_tc, &p);
+        assert_eq!(fmt_fail.verb, "Failed write");
+        assert!(fmt_fail.is_error);
+        assert!(fmt_fail.rel_path_to_open.is_none());
+    }
+
+    #[test]
+    fn shift_enter_is_not_stolen_by_bare_enter_guard() {
+        let raw = egui::RawInput {
+            modifiers: egui::Modifiers::SHIFT,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut bare_enter = false;
+        let mut shift_enter_remaining = false;
+        let _ = ctx.run(raw, |ctx| {
+            bare_enter = ctx.input_mut(|i| {
+                if !i.modifiers.any() {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                } else {
+                    false
+                }
+            });
+            shift_enter_remaining = ctx.input_mut(|i| {
+                i.consume_shortcut(&composer_return_key_shortcut())
+            });
+        });
+        assert!(!bare_enter, "Shift+Enter must not trigger bare-Enter submit");
+        assert!(
+            shift_enter_remaining,
+            "Shift+Enter must remain available for TextEdit newline insertion"
         );
     }
 }

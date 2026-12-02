@@ -574,6 +574,9 @@ pub struct GuiState {
     pub hub_model_search: String,
     pub show_model_popover: bool,
     pub show_token_monitor: bool,
+    pub detached_stage: bool,
+    pub detached_settings: bool,
+    pub detached_monitor: bool,
     pub attach_ws_filter: String,
     pub is_generating: bool,
     pub turn_started_at: Option<Instant>,
@@ -792,6 +795,9 @@ impl GuiState {
             hub_model_search: String::new(),
             show_model_popover: false,
             show_token_monitor: false,
+            detached_stage: false,
+            detached_settings: false,
+            detached_monitor: false,
             attach_ws_filter: String::new(),
             is_generating: false,
             turn_started_at: None,
@@ -1001,7 +1007,38 @@ impl GuiState {
 
     pub fn return_to_workspace(&mut self) {
         self.show_settings_modal = false;
+        self.detached_settings = false;
         self.close_transient_popovers();
+    }
+
+    pub fn detach_stage(&mut self) {
+        self.detached_stage = true;
+        self.show_workbench = true;
+        self.workspace_focus = WorkspaceFocus::Chat;
+    }
+
+    pub fn dock_stage(&mut self) {
+        self.detached_stage = false;
+        self.show_workbench = true;
+    }
+
+    pub fn detach_settings(&mut self) {
+        self.show_settings_modal = true;
+        self.detached_settings = true;
+    }
+
+    pub fn dock_settings(&mut self) {
+        self.detached_settings = false;
+        self.show_settings_modal = true;
+    }
+
+    pub fn detach_monitor(&mut self) {
+        self.detached_monitor = true;
+        self.show_token_monitor = false;
+    }
+
+    pub fn dock_monitor(&mut self) {
+        self.detached_monitor = false;
     }
 
     pub fn record_session_nav(&mut self, sid: String) {
@@ -2248,6 +2285,32 @@ mod tests {
         st.record_session_nav("s2".into());
         assert_eq!(st.session_history, vec!["s1".to_string(), "s2".to_string()]);
         assert_eq!(st.nav_idx, 1);
+
+        // Multi-viewport dock/undock transitions
+        st.detach_stage();
+        assert!(st.detached_stage);
+        assert_eq!(st.workspace_focus, WorkspaceFocus::Chat);
+        st.dock_stage();
+        assert!(!st.detached_stage);
+        assert!(st.show_workbench);
+
+        st.detach_settings();
+        assert!(st.detached_settings);
+        assert!(st.show_settings_modal);
+        st.dock_settings();
+        assert!(!st.detached_settings);
+        assert!(st.show_settings_modal);
+        st.detach_settings();
+        st.return_to_workspace();
+        assert!(!st.detached_settings);
+        assert!(!st.show_settings_modal);
+
+        st.show_token_monitor = true;
+        st.detach_monitor();
+        assert!(st.detached_monitor);
+        assert!(!st.show_token_monitor);
+        st.dock_monitor();
+        assert!(!st.detached_monitor);
     }
 
     #[test]

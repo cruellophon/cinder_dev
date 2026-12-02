@@ -83,6 +83,18 @@ pub fn render_settings_content(
                         state.settings_in_hub = true;
                     }
                 }
+                if !state.detached_settings
+                    && icon_button(
+                        ui,
+                        p,
+                        Icon::PopOut,
+                        false,
+                        "Pop Out Control Hub & Model Forge into its own OS window",
+                    )
+                    .clicked()
+                {
+                    state.detach_settings();
+                }
 
                 if !q.is_empty() {
                     ui.label(

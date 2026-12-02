@@ -35,5 +35,6 @@ desktop.ini
 *.swp
 *.tmp
 
-# Experimental website (kept local only)
+# Experimental website & personal daily notes (kept local only)
 /website/
+/Daily/

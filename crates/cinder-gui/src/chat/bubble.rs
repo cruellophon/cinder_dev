@@ -715,6 +715,7 @@ pub(super) fn render_chat_message_list(
                 && !state.show_model_popover
                 && !state.show_downloads_popover
                 && !state.show_status_popover
+                && !state.show_token_monitor
                 && matches!(state.prompt_modal, PromptModal::None);
             let visible_msg = msg_rect.intersect(scroll_clip);
             let ptr_pos = ctx.pointer_hover_pos();
