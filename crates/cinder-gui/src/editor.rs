@@ -1,4 +1,4 @@
-use crate::app_state::{GuiState, MarkdownViewMode, StageTab};
+use crate::app_state::{GuiState, MarkdownViewMode, PromptModal, StageTab};
 use crate::backend::BackendHandle;
 use crate::icons::Icon;
 use crate::markdown::{highlight_code_job, render_markdown};
@@ -69,9 +69,17 @@ pub fn render_editor_view(
                 state.active_tab_path = Some(p_act);
             }
             if let Some(cidx) = close_idx {
-                let removed = state.editor_tabs.remove(cidx);
-                if state.active_tab_path.as_deref() == Some(&removed.rel_path) {
-                    state.active_tab_path = state.editor_tabs.last().map(|t| t.rel_path.clone());
+                if state.editor_tabs[cidx].is_dirty() {
+                    let rp = state.editor_tabs[cidx].rel_path.clone();
+                    state.prompt_modal = PromptModal::ConfirmCloseDirtyTab {
+                        tab_idx: cidx,
+                        rel_path: rp,
+                    };
+                } else {
+                    let removed = state.editor_tabs.remove(cidx);
+                    if state.active_tab_path.as_deref() == Some(&removed.rel_path) {
+                        state.active_tab_path = state.editor_tabs.last().map(|t| t.rel_path.clone());
+                    }
                 }
             }
         });
@@ -123,6 +131,11 @@ pub fn render_editor_view(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                     ui.label(egui::RichText::new(&rel_path).monospace().color(p.muted));
+                    if let Some((ref jp, jl, ts)) = state.editor_jump_highlight {
+                        if jp == &rel_path && ts.elapsed().as_secs_f32() < 3.0 {
+                            badge(ui, &format!("Line {jl}"), p.accent_hot, p.bg_card);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         if kind == "text" {
@@ -170,6 +183,60 @@ pub fn render_editor_view(
                             }
                             if secondary_button(ui, p, "Find (Ctrl+F)").clicked() {
                                 state.editor_find_open = !state.editor_find_open;
+                            }
+                            let lines_clicked = if state.editor_line_numbers {
+                                primary_button(ui, p, "# Lines").clicked()
+                            } else {
+                                secondary_button(ui, p, "# Lines").clicked()
+                            };
+                            if lines_clicked {
+                                state.editor_line_numbers = !state.editor_line_numbers;
+                            }
+                            let wrap_clicked = if state.editor_word_wrap {
+                                primary_button(ui, p, "Wrap").clicked()
+                            } else {
+                                secondary_button(ui, p, "Wrap").clicked()
+                            };
+                            if wrap_clicked {
+                                state.editor_word_wrap = !state.editor_word_wrap;
+                            }
+                            if let Some((sel_a, sel_b)) = state.editor_selection_chars {
+                                if sel_b > sel_a
+                                    && primary_button(ui, p, "Send Selection to Chat")
+                                        .on_hover_text(
+                                            "Insert @file#Lstart-Lend reference into chat prompt",
+                                        )
+                                        .clicked()
+                                {
+                                    let s_line = char_offset_to_1based_line(
+                                        &state.editor_tabs[idx].content,
+                                        sel_a,
+                                    );
+                                    let e_line = char_offset_to_1based_line(
+                                        &state.editor_tabs[idx].content,
+                                        sel_b.saturating_sub(1).max(sel_a),
+                                    );
+                                    let ref_tok = if s_line == e_line {
+                                        format!("@{rel_path}#L{s_line} ")
+                                    } else {
+                                        format!("@{rel_path}#L{s_line}-L{e_line} ")
+                                    };
+                                    if !state.prompt_text.is_empty()
+                                        && !state.prompt_text.ends_with([' ', '\n'])
+                                    {
+                                        state.prompt_text.push(' ');
+                                    }
+                                    state.prompt_text.push_str(&ref_tok);
+                                    if !abs_path.as_os_str().is_empty()
+                                        && !state.attached_files.iter().any(|f| f == &rel_path)
+                                    {
+                                        state.attached_files.push(rel_path.clone());
+                                    }
+                                    state.set_toast(
+                                        format!("Added {ref_tok} to chat composer."),
+                                        false,
+                                    );
+                                }
                             }
                         } else if secondary_button(ui, p, "Open Externally").clicked() {
                             let _ = harness_tools::open_with_system_default(&abs_path);
@@ -369,74 +436,19 @@ pub fn render_editor_view(
                         .next()
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let line_count = state.editor_tabs[idx].content.lines().count().max(1);
-                    let gutter: String = (1..=line_count)
-                        .map(|n| format!("{n:>4}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    egui::ScrollArea::both()
-                        .id_salt(("ed_code_scroll", &rel_path))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.horizontal_top(|ui| {
-                                ui.label(
-                                    egui::RichText::new(gutter)
-                                        .monospace()
-                                        .color(p.muted),
-                                );
-                                let mut layouter =
-                                    |ui: &egui::Ui, string: &str, wrap_width: f32| {
-                                        let mut j = highlight_code_job(string, &ext, p);
-                                        j.wrap.max_width = wrap_width;
-                                        ui.fonts(|f| f.layout_job(j))
-                                    };
-                                let ed_resp = ui.add(
-                                    egui::TextEdit::multiline(&mut state.editor_tabs[idx].content)
-                                        .font(egui::TextStyle::Monospace)
-                                        .layouter(&mut layouter)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .frame(false),
-                                );
-                                ed_resp.context_menu(|ui| {
-                                    if ui.button("Copy File Contents").clicked() {
-                                        copy_to_clipboard(ctx, &state.editor_tabs[idx].content);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Cut (Copy + Clear)").clicked() {
-                                        copy_to_clipboard(ctx, &state.editor_tabs[idx].content);
-                                        state.editor_tabs[idx].content.clear();
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Paste from Clipboard").clicked() {
-                                        if let Ok(txt) =
-                                            arboard::Clipboard::new().and_then(|mut c| c.get_text())
-                                        {
-                                            state.editor_tabs[idx].content.push_str(&txt);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    ui.separator();
-                                    if ui.button("Save File (Ctrl+S)").clicked() {
-                                        let txt = state.editor_tabs[idx].content.clone();
-                                        state.editor_tabs[idx].saved_content = txt.clone();
-                                        backend.save_workspace_file(rel_path.clone(), txt);
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Attach to Chat").clicked() {
-                                        if !state.attached_files.iter().any(|f| f == &rel_path) {
-                                            state.attached_files.push(rel_path.clone());
-                                        }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Reveal in Explorer").clicked() {
-                                        backend.reveal_entry(abs_path.clone());
-                                        ui.close_menu();
-                                    }
-                                });
-                            });
-                        });
+                    render_code_text_edit_with_gutter(
+                        ctx,
+                        ui,
+                        state,
+                        backend,
+                        p,
+                        idx,
+                        &rel_path,
+                        &abs_path,
+                        &ext,
+                        None,
+                        ("ed_code_scroll", &rel_path),
+                    );
                 } else {
                     ui.label(&state.editor_tabs[idx].content);
                 }
@@ -709,44 +721,157 @@ fn render_markdown_source_pane(
         }
     }
 
-    let line_count = state.editor_tabs[idx].content.lines().count().max(1);
-    let gutter: String = (1..=line_count)
-        .map(|n| format!("{n:>4}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    render_code_text_edit_with_gutter(
+        ctx,
+        ui,
+        state,
+        backend,
+        p,
+        idx,
+        rel_path,
+        abs_path,
+        "md",
+        Some(ed_id),
+        ("ed_md_code_scroll", rel_path),
+    );
+}
 
-    egui::ScrollArea::both()
-        .id_salt(("ed_md_code_scroll", rel_path))
+#[allow(clippy::too_many_arguments)]
+fn render_code_text_edit_with_gutter(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut GuiState,
+    backend: &Arc<BackendHandle>,
+    p: &CinderPalette,
+    idx: usize,
+    rel_path: &str,
+    abs_path: &std::path::Path,
+    syntax_lang: &str,
+    ed_id: Option<egui::Id>,
+    scroll_salt: (&'static str, &str),
+) {
+    let line_count = state.editor_tabs[idx].content.lines().count().max(1);
+    let jump_target_line = state.pending_editor_jump_line.as_ref().and_then(|(jp, ln)| {
+        let jnorm = jp.replace('\\', "/");
+        let rnorm = rel_path.replace('\\', "/");
+        if jnorm == rnorm || rnorm.ends_with(&format!("/{jnorm}")) {
+            Some(*ln)
+        } else {
+            None
+        }
+    });
+    if jump_target_line.is_some() {
+        state.pending_editor_jump_line = None;
+    }
+
+    let gutter = if state.editor_line_numbers {
+        let g: String = (1..=line_count)
+            .map(|n| format!("{n:>4}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(g)
+    } else {
+        None
+    };
+
+    let wrap = state.editor_word_wrap;
+    let scroll_area = if wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll_area
+        .id_salt(scroll_salt)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.label(egui::RichText::new(gutter).monospace().color(p.muted));
+                if let Some(g) = gutter {
+                    ui.label(egui::RichText::new(g).monospace().color(p.muted));
+                }
                 let mut layouter = |ui: &egui::Ui, string: &str, wrap_width: f32| {
-                    let mut j = highlight_code_job(string, "md", p);
-                    j.wrap.max_width = wrap_width;
+                    let mut j = highlight_code_job(string, syntax_lang, p);
+                    j.wrap.max_width = if wrap { wrap_width } else { f32::INFINITY };
                     ui.fonts(|f| f.layout_job(j))
                 };
-                let ed_resp = ui.add(
-                    egui::TextEdit::multiline(&mut state.editor_tabs[idx].content)
-                        .id(ed_id)
-                        .font(egui::TextStyle::Monospace)
-                        .layouter(&mut layouter)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .frame(false),
-                );
+                let desired_w = if wrap {
+                    ui.available_width().max(120.0)
+                } else {
+                    f32::INFINITY
+                };
+                let mut te = egui::TextEdit::multiline(&mut state.editor_tabs[idx].content)
+                    .font(egui::TextStyle::Monospace)
+                    .layouter(&mut layouter)
+                    .code_editor()
+                    .desired_width(desired_w)
+                    .frame(false);
+                if let Some(id) = ed_id {
+                    te = te.id(id);
+                }
+                let mut output = te.show(ui);
+                let ed_resp = output.response.clone();
+
+                if let Some(target_line) = jump_target_line {
+                    let char_off = char_offset_of_1based_line(
+                        &state.editor_tabs[idx].content,
+                        target_line,
+                    );
+                    let cur = egui::text::CCursor::new(char_off);
+                    output
+                        .state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(cur)));
+                    output.state.store(ctx, ed_resp.id);
+                    ed_resp.request_focus();
+                    let frac = ((target_line.saturating_sub(1)) as f32
+                        / line_count.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                    let target_y = ed_resp.rect.top() + ed_resp.rect.height() * frac;
+                    ui.scroll_to_rect(
+                        egui::Rect::from_center_size(
+                            egui::pos2(ed_resp.rect.left() + 40.0, target_y),
+                            egui::vec2(40.0, 28.0),
+                        ),
+                        Some(egui::Align::Center),
+                    );
+                    state.editor_jump_highlight =
+                        Some((rel_path.to_string(), target_line, std::time::Instant::now()));
+                    state.set_toast(format!("Jumped to line {target_line}"), false);
+                }
+
+                if ed_resp.has_focus() {
+                    if let Some(cr) = output.cursor_range {
+                        let a = cr.primary.ccursor.index;
+                        let b = cr.secondary.ccursor.index;
+                        state.editor_selection_chars = if a != b {
+                            Some((a.min(b), a.max(b)))
+                        } else {
+                            None
+                        };
+                    }
+                }
+
                 ed_resp.context_menu(|ui| {
                     if ui.button("Copy File Contents").clicked() {
                         copy_to_clipboard(ctx, &state.editor_tabs[idx].content);
                         ui.close_menu();
                     }
+                    if ui.button("Cut (Copy + Clear)").clicked() {
+                        copy_to_clipboard(ctx, &state.editor_tabs[idx].content);
+                        state.editor_tabs[idx].content.clear();
+                        ui.close_menu();
+                    }
+                    if ui.button("Paste from Clipboard").clicked() {
+                        backend.ingest_clipboard_text_for_editor(rel_path.to_string());
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("Save File (Ctrl+S)").clicked() {
                         let txt = state.editor_tabs[idx].content.clone();
                         state.editor_tabs[idx].saved_content = txt.clone();
                         backend.save_workspace_file(rel_path.to_string(), txt);
                         ui.close_menu();
                     }
-                    if ui.button("Pin to Chat").clicked() {
+                    if ui.button("Attach to Chat").clicked() {
                         if !state.attached_files.iter().any(|f| f == rel_path) {
                             state.attached_files.push(rel_path.to_string());
                         }
@@ -759,6 +884,30 @@ fn render_markdown_source_pane(
                 });
             });
         });
+}
+
+fn char_offset_of_1based_line(text: &str, target_line: usize) -> usize {
+    if target_line <= 1 {
+        return 0;
+    }
+    let mut cur_line = 1usize;
+    for (ci, ch) in text.chars().enumerate() {
+        if cur_line >= target_line {
+            return ci;
+        }
+        if ch == '\n' {
+            cur_line += 1;
+        }
+    }
+    text.chars().count()
+}
+
+fn char_offset_to_1based_line(text: &str, char_idx: usize) -> usize {
+    text.chars()
+        .take(char_idx)
+        .filter(|&c| c == '\n')
+        .count()
+        + 1
 }
 
 fn render_md_inspector_drawer(

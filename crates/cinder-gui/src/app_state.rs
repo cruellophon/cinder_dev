@@ -5,7 +5,7 @@ use harness_store::{AgentMode, PlanStatus, ProviderKind};
 use harness_tools::{GitDiffEntry, IndexStats, KnowledgeSearchHit, McpProbeResult, WorkspaceFileNode};
 use image::GenericImageView;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -419,6 +419,10 @@ pub enum PromptModal {
         user_msg_idx: usize,
         affected_files: Vec<(String, bool)>,
     },
+    ConfirmCloseDirtyTab {
+        tab_idx: usize,
+        rel_path: String,
+    },
 }
 
 /// Groups direct and OpenRouter-proxied model IDs under a canonical lab vendor key + display label.
@@ -492,6 +496,27 @@ pub struct SelectableModel {
     pub quota_tooltip: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionDraft {
+    pub prompt_text: String,
+    pub attached_files: Vec<String>,
+    pub attached_media: Vec<harness_store::MediaAttachment>,
+}
+
+pub fn next_favorite_model(favorites: &[String], current: &str) -> Option<String> {
+    if favorites.is_empty() {
+        return None;
+    }
+    let idx = favorites
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(current));
+    let next_idx = match idx {
+        Some(i) => (i + 1) % favorites.len(),
+        None => 0,
+    };
+    Some(favorites[next_idx].clone())
+}
+
 pub struct GuiState {
     pub snap: Option<Arc<UiSnapshot>>,
 
@@ -502,6 +527,7 @@ pub struct GuiState {
     pub workspace_focus: WorkspaceFocus,
     pub dock_chat_when_stage_focused: bool,
     pub sidebar_width: f32,
+    pub stage_width: f32,
     pub show_terminal: bool,
     pub terminal_height: f32,
 
@@ -547,13 +573,40 @@ pub struct GuiState {
     pub model_sort: String, // "featured" | "name" | "context"
     pub hub_model_search: String,
     pub show_model_popover: bool,
+    pub show_token_monitor: bool,
     pub attach_ws_filter: String,
     pub is_generating: bool,
     pub turn_started_at: Option<Instant>,
+    pub chat_auto_follow: bool,
+    pub chat_scroll_to_bottom_frames: u8,
+    pub session_drafts: HashMap<String, SessionDraft>,
+    pub last_draft_session_id: Option<String>,
+    pub prompt_history_idx: Option<usize>,
+    pub prompt_history_stashed: String,
+    pub model_picker_idx: usize,
+    pub mode_picker_idx: usize,
+    pub show_chat_find: bool,
+    pub chat_find_query: String,
+    pub chat_find_match_idx: usize,
+    pub chat_find_focus_req: bool,
+    pub chat_find_scroll_to_msg: Option<String>,
+    pub dismissed_handoff_sessions: HashSet<String>,
+    pub spend_warn_draft: String,
+    pub hard_budget_draft: String,
+    pub token_budget_draft: String,
+    pub show_archived_sessions: bool,
+    pub layout_prefs_hydrated: bool,
+    pub layout_save_dirty_since: Option<Instant>,
+    pub last_saved_layout_sig: (f32, f32, f32, bool, bool),
 
     // Editor, Terminal & Knowledge Vault
     pub editor_tabs: Vec<EditorTab>,
     pub active_tab_path: Option<String>,
+    pub pending_editor_jump_line: Option<(String, usize)>,
+    pub editor_line_numbers: bool,
+    pub editor_word_wrap: bool,
+    pub editor_selection_chars: Option<(usize, usize)>,
+    pub editor_jump_highlight: Option<(String, usize, Instant)>,
     pub editor_find_open: bool,
     pub editor_find_query: String,
     pub editor_replace_query: String,
@@ -700,6 +753,7 @@ impl GuiState {
             workspace_focus: WorkspaceFocus::Chat,
             dock_chat_when_stage_focused: true,
             sidebar_width: 248.0,
+            stage_width: 420.0,
             show_terminal: false,
             terminal_height: 190.0,
             stage_tab: StageTab::Artifacts,
@@ -737,11 +791,38 @@ impl GuiState {
             model_sort: "featured".into(),
             hub_model_search: String::new(),
             show_model_popover: false,
+            show_token_monitor: false,
             attach_ws_filter: String::new(),
             is_generating: false,
             turn_started_at: None,
+            chat_auto_follow: true,
+            chat_scroll_to_bottom_frames: 0,
+            session_drafts: HashMap::new(),
+            last_draft_session_id: None,
+            prompt_history_idx: None,
+            prompt_history_stashed: String::new(),
+            model_picker_idx: 0,
+            mode_picker_idx: 0,
+            show_chat_find: false,
+            chat_find_query: String::new(),
+            chat_find_match_idx: 0,
+            chat_find_focus_req: false,
+            chat_find_scroll_to_msg: None,
+            dismissed_handoff_sessions: HashSet::new(),
+            spend_warn_draft: String::new(),
+            hard_budget_draft: String::new(),
+            token_budget_draft: String::new(),
+            show_archived_sessions: false,
+            layout_prefs_hydrated: false,
+            layout_save_dirty_since: None,
+            last_saved_layout_sig: (248.0, 420.0, 190.0, true, true),
             editor_tabs: Vec::new(),
             active_tab_path: None,
+            pending_editor_jump_line: None,
+            editor_line_numbers: true,
+            editor_word_wrap: true,
+            editor_selection_chars: None,
+            editor_jump_highlight: None,
             editor_find_open: false,
             editor_find_query: String::new(),
             editor_replace_query: String::new(),
@@ -865,6 +946,7 @@ impl GuiState {
 
     pub fn close_transient_popovers(&mut self) {
         self.show_model_popover = false;
+        self.show_token_monitor = false;
         self.show_status_popover = false;
         self.show_downloads_popover = false;
     }
@@ -1118,6 +1200,67 @@ impl GuiState {
         if self.session_history.is_empty() && !snap.settings.active_session_id.is_empty() {
             self.record_session_nav(snap.settings.active_session_id.clone());
         }
+        self.sync_session_draft(&snap.settings.active_session_id);
+        if self.spend_warn_draft.is_empty() {
+            if let Some(lim) = snap.settings.session_spend_warn_usd {
+                self.spend_warn_draft = format!("{lim:.2}");
+            }
+        }
+        if self.hard_budget_draft.is_empty() {
+            if let Some(cap) = snap.settings.hard_budget_cap_usd {
+                self.hard_budget_draft = format!("{cap:.2}");
+            }
+        }
+        if self.token_budget_draft.is_empty() {
+            if let Some(tok) = snap.settings.session_token_budget {
+                self.token_budget_draft = tok.to_string();
+            }
+        }
+    }
+
+    pub fn sync_session_draft(&mut self, active_session_id: &str) {
+        let target = active_session_id.trim();
+        if target.is_empty() || self.last_draft_session_id.as_deref() == Some(target) {
+            return;
+        }
+        if let Some(prev_id) = self.last_draft_session_id.take() {
+            let has_draft = !self.prompt_text.is_empty()
+                || !self.attached_files.is_empty()
+                || !self.attached_media.is_empty();
+            if has_draft {
+                self.session_drafts.insert(
+                    prev_id,
+                    SessionDraft {
+                        prompt_text: std::mem::take(&mut self.prompt_text),
+                        attached_files: std::mem::take(&mut self.attached_files),
+                        attached_media: std::mem::take(&mut self.attached_media),
+                    },
+                );
+            } else {
+                self.session_drafts.remove(&prev_id);
+                self.prompt_text.clear();
+                self.attached_files.clear();
+                self.attached_media.clear();
+            }
+            if let Some(restored) = self.session_drafts.remove(target) {
+                self.prompt_text = restored.prompt_text;
+                self.attached_files = restored.attached_files;
+                self.attached_media = restored.attached_media;
+            } else {
+                self.prompt_text.clear();
+                self.attached_files.clear();
+                self.attached_media.clear();
+            }
+        } else if let Some(restored) = self.session_drafts.remove(target) {
+            self.prompt_text = restored.prompt_text;
+            self.attached_files = restored.attached_files;
+            self.attached_media = restored.attached_media;
+        }
+        self.prompt_history_idx = None;
+        self.prompt_history_stashed.clear();
+        self.chat_auto_follow = true;
+        self.chat_scroll_to_bottom_frames = 2;
+        self.last_draft_session_id = Some(target.to_string());
     }
 
     pub fn selectable_models(&self, respect_only_reachable: bool) -> Vec<SelectableModel> {
@@ -1165,7 +1308,7 @@ impl GuiState {
             });
         }
 
-        for m in &snap.cloud_catalog {
+        for m in snap.cloud_catalog.iter() {
             if respect_only_reachable && m.requires_payment {
                 continue;
             }
@@ -1269,41 +1412,18 @@ impl GuiState {
         Some(handle)
     }
 
-    fn push_rgba_image_attachment(&mut self, w: u32, h: u32, rgba: Vec<u8>, name_override: Option<String>) -> bool {
-        use image::ImageEncoder;
-        if w == 0 || h == 0 {
-            return false;
-        }
-        let Some(rgba_buf) = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba) else {
+    fn push_rgba_image_attachment(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        name_override: Option<String>,
+    ) -> bool {
+        let Some(media) = encode_rgba_png_attachment(w, h, rgba, name_override) else {
             return false;
         };
-        let mut png_bytes = Vec::new();
-        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-        if encoder
-            .write_image(
-                rgba_buf.as_raw(),
-                w,
-                h,
-                image::ExtendedColorType::Rgba8,
-            )
-            .is_err()
-            || png_bytes.is_empty()
-        {
-            return false;
-        }
-        let size_bytes = png_bytes.len() as u64;
-        let name = name_override.unwrap_or_else(|| {
-            format!("screenshot-{}.png", chrono::Local::now().format("%H%M%S"))
-        });
-        let b64 = encode_base64(&png_bytes);
-        self.attached_media.push(harness_store::MediaAttachment {
-            id: uuid::Uuid::new_v4().to_string(),
-            name,
-            mime_type: "image/png".into(),
-            data_base64: Some(b64),
-            text_content: None,
-            size_bytes,
-        });
+        let size_bytes = media.size_bytes;
+        self.attached_media.push(media);
         self.set_toast(
             format!("Pasted screenshot {}×{} ({}) into chat.", w, h, fmt_bytes(size_bytes)),
             false,
@@ -1347,94 +1467,29 @@ impl GuiState {
     }
 
     pub fn attach_dropped_bytes(&mut self, name: String, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let size_bytes = bytes.len() as u64;
-        let lower_name = name.to_ascii_lowercase();
+        let ingested = ingest_dropped_bytes_blocking(name, bytes);
+        self.apply_ingested_attachments(ingested);
+    }
 
-        if let Ok(fmt) = image::guess_format(bytes) {
-            let direct_mime = match fmt {
-                image::ImageFormat::Png => Some("image/png"),
-                image::ImageFormat::Jpeg => Some("image/jpeg"),
-                image::ImageFormat::WebP => Some("image/webp"),
-                image::ImageFormat::Gif => Some("image/gif"),
-                _ => None,
-            };
-            if let Some(mime) = direct_mime {
-                if !self
-                    .attached_media
-                    .iter()
-                    .any(|m| m.name == name && m.size_bytes == size_bytes)
-                {
-                    self.attached_media.push(harness_store::MediaAttachment {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: name.clone(),
-                        mime_type: mime.into(),
-                        data_base64: Some(encode_base64(bytes)),
-                        text_content: None,
-                        size_bytes,
-                    });
-                    self.set_toast(format!("Attached image {name} for Vision."), false);
-                }
-                return;
-            }
-            if let Ok(dyn_img) = image::load_from_memory(bytes) {
-                let rgba = dyn_img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                if self.push_rgba_image_attachment(w, h, rgba.into_raw(), Some(format!("{name}.png"))) {
-                    return;
-                }
+    pub fn apply_ingested_attachments(&mut self, ingested: IngestedAttachments) -> Option<String> {
+        for rel in ingested.attached_files {
+            if !self.attached_files.iter().any(|f| f == &rel) {
+                self.attached_files.push(rel);
             }
         }
-
-        if lower_name.ends_with(".pdf") {
-            let tmp = std::env::temp_dir()
-                .join(format!("cinder_drop_{}.pdf", uuid::Uuid::new_v4().simple()));
-            let extracted = if std::fs::write(&tmp, bytes).is_ok() {
-                let res = harness_tools::extract_pdf_file_text(&tmp, 20).ok();
-                let _ = std::fs::remove_file(&tmp);
-                res
-            } else {
-                None
-            };
-            let text_content = extracted.unwrap_or_else(|| {
-                format!("[PDF file attached: {name} ({}) — text extraction yielded no selectable text]", fmt_bytes(size_bytes))
-            });
-            self.attached_media.push(harness_store::MediaAttachment {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.clone(),
-                mime_type: "application/pdf".into(),
-                data_base64: None,
-                text_content: Some(text_content),
-                size_bytes,
-            });
-            self.set_toast(format!("Attached PDF {name}."), false);
-            return;
+        for media in ingested.media {
+            if !self
+                .attached_media
+                .iter()
+                .any(|m| m.name == media.name && m.size_bytes == media.size_bytes)
+            {
+                self.attached_media.push(media);
+            }
         }
-
-        if let Some(txt) = decode_dropped_text(bytes) {
-            let capped: String = txt.chars().take(24_000).collect();
-            self.attached_media.push(harness_store::MediaAttachment {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.clone(),
-                mime_type: "text/plain".into(),
-                data_base64: None,
-                text_content: Some(capped),
-                size_bytes,
-            });
-            self.set_toast(format!("Attached file {name}."), false);
-        } else {
-            self.attached_media.push(harness_store::MediaAttachment {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: name.clone(),
-                mime_type: "application/octet-stream".into(),
-                data_base64: None,
-                text_content: Some(format!("[Binary file attached: {name} ({})]", fmt_bytes(size_bytes))),
-                size_bytes,
-            });
-            self.set_toast(format!("Attached binary file {name}."), false);
+        for (msg, is_err) in ingested.toasts {
+            self.set_toast(msg, is_err);
         }
+        ingested.external_dir_to_open
     }
 
     pub fn attach_external_paths(&mut self, paths: &[PathBuf]) -> Option<String> {
@@ -1444,152 +1499,327 @@ impl GuiState {
             .map(|s| s.settings.active_workspace_path.trim())
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
-        let mut external_dir_to_open: Option<String> = None;
+        let ingested = ingest_external_paths_blocking(ws_root.as_deref(), paths);
+        self.apply_ingested_attachments(ingested)
+    }
+}
 
-        for path in paths {
-            if path.is_dir() {
-                if let Some(ref root) = ws_root {
-                    if let Some(rel) = harness_tools::relative_to_workspace(root, path) {
-                        if !rel.is_empty() && !self.attached_files.iter().any(|f| f == &rel) {
-                            self.attached_files.push(rel.clone());
-                            self.set_toast(format!("Attached folder {rel} to chat."), false);
-                        }
+#[derive(Debug, Clone, Default)]
+pub struct IngestedAttachments {
+    pub attached_files: Vec<String>,
+    pub media: Vec<harness_store::MediaAttachment>,
+    pub external_dir_to_open: Option<String>,
+    pub toasts: Vec<(String, bool)>,
+}
+
+pub fn encode_rgba_png_attachment(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    name_override: Option<String>,
+) -> Option<harness_store::MediaAttachment> {
+    use image::ImageEncoder;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let rgba_buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba)?;
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    if encoder
+        .write_image(
+            rgba_buf.as_raw(),
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        )
+        .is_err()
+        || png_bytes.is_empty()
+    {
+        return None;
+    }
+    let size_bytes = png_bytes.len() as u64;
+    let name = name_override.unwrap_or_else(|| {
+        format!("screenshot-{}.png", chrono::Local::now().format("%H%M%S"))
+    });
+    let b64 = encode_base64(&png_bytes);
+    Some(harness_store::MediaAttachment {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        mime_type: "image/png".into(),
+        data_base64: Some(b64),
+        text_content: None,
+        size_bytes,
+    })
+}
+
+pub fn ingest_dropped_bytes_blocking(name: String, bytes: &[u8]) -> IngestedAttachments {
+    let mut out = IngestedAttachments::default();
+    if bytes.is_empty() {
+        return out;
+    }
+    let size_bytes = bytes.len() as u64;
+    let lower_name = name.to_ascii_lowercase();
+
+    if let Ok(fmt) = image::guess_format(bytes) {
+        let direct_mime = match fmt {
+            image::ImageFormat::Png => Some("image/png"),
+            image::ImageFormat::Jpeg => Some("image/jpeg"),
+            image::ImageFormat::WebP => Some("image/webp"),
+            image::ImageFormat::Gif => Some("image/gif"),
+            _ => None,
+        };
+        if let Some(mime) = direct_mime {
+            out.media.push(harness_store::MediaAttachment {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.clone(),
+                mime_type: mime.into(),
+                data_base64: Some(encode_base64(bytes)),
+                text_content: None,
+                size_bytes,
+            });
+            out.toasts
+                .push((format!("Attached image {name} for Vision."), false));
+            return out;
+        }
+        if let Ok(dyn_img) = image::load_from_memory(bytes) {
+            let rgba = dyn_img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if let Some(media) =
+                encode_rgba_png_attachment(w, h, rgba.into_raw(), Some(format!("{name}.png")))
+            {
+                let sb = media.size_bytes;
+                let mname = media.name.clone();
+                out.media.push(media);
+                out.toasts.push((
+                    format!("Attached image {mname} ({}) for Vision.", fmt_bytes(sb)),
+                    false,
+                ));
+                return out;
+            }
+        }
+    }
+
+    if lower_name.ends_with(".pdf") {
+        let tmp = std::env::temp_dir()
+            .join(format!("cinder_drop_{}.pdf", uuid::Uuid::new_v4().simple()));
+        let extracted = if std::fs::write(&tmp, bytes).is_ok() {
+            let res = harness_tools::extract_pdf_file_text(&tmp, 20).ok();
+            let _ = std::fs::remove_file(&tmp);
+            res
+        } else {
+            None
+        };
+        let text_content = extracted.unwrap_or_else(|| {
+            format!(
+                "[PDF file attached: {name} ({}) — text extraction yielded no selectable text]",
+                fmt_bytes(size_bytes)
+            )
+        });
+        out.media.push(harness_store::MediaAttachment {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.clone(),
+            mime_type: "application/pdf".into(),
+            data_base64: None,
+            text_content: Some(text_content),
+            size_bytes,
+        });
+        out.toasts.push((format!("Attached PDF {name}."), false));
+        return out;
+    }
+
+    if let Some(txt) = decode_dropped_text(bytes) {
+        let capped: String = txt.chars().take(24_000).collect();
+        out.media.push(harness_store::MediaAttachment {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.clone(),
+            mime_type: "text/plain".into(),
+            data_base64: None,
+            text_content: Some(capped),
+            size_bytes,
+        });
+        out.toasts.push((format!("Attached file {name}."), false));
+    } else {
+        out.media.push(harness_store::MediaAttachment {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.clone(),
+            mime_type: "application/octet-stream".into(),
+            data_base64: None,
+            text_content: Some(format!(
+                "[Binary file attached: {name} ({})]",
+                fmt_bytes(size_bytes)
+            )),
+            size_bytes,
+        });
+        out.toasts
+            .push((format!("Attached binary file {name}."), false));
+    }
+    out
+}
+
+pub fn ingest_external_paths_blocking(
+    ws_root: Option<&Path>,
+    paths: &[PathBuf],
+) -> IngestedAttachments {
+    let mut out = IngestedAttachments::default();
+    for path in paths {
+        if path.is_dir() {
+            if let Some(root) = ws_root {
+                if let Some(rel) = harness_tools::relative_to_workspace(root, path) {
+                    if !rel.is_empty() && !out.attached_files.iter().any(|f| f == &rel) {
+                        out.attached_files.push(rel.clone());
+                        out.toasts
+                            .push((format!("Attached folder {rel} to chat."), false));
+                    }
+                    continue;
+                }
+            }
+            let dir_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("folder");
+            out.external_dir_to_open = Some(path.to_string_lossy().to_string());
+            out.toasts.push((
+                format!("Opening folder {dir_name} as active project..."),
+                false,
+            ));
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_img_ext = matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "jfif"
+        );
+
+        if let Some(root) = ws_root {
+            if let Some(rel) = harness_tools::relative_to_workspace(root, path) {
+                if !rel.is_empty() {
+                    if !out.attached_files.iter().any(|f| f == &rel) {
+                        out.attached_files.push(rel.clone());
+                    }
+                    if !is_img_ext {
+                        out.toasts
+                            .push((format!("Attached workspace file {rel}."), false));
                         continue;
                     }
                 }
-                let dir_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("folder");
-                external_dir_to_open = Some(path.to_string_lossy().to_string());
-                self.set_toast(format!("Opening folder {dir_name} as active project..."), false);
-                continue;
-            }
-            if !path.is_file() {
-                continue;
-            }
-
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("attachment")
-                .to_string();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_img_ext = matches!(
-                ext.as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "jfif"
-            );
-
-            if let Some(ref root) = ws_root {
-                if let Some(rel) = harness_tools::relative_to_workspace(root, path) {
-                    if !rel.is_empty() {
-                        if !self.attached_files.iter().any(|f| f == &rel) {
-                            self.attached_files.push(rel.clone());
-                        }
-                        if !is_img_ext {
-                            self.set_toast(format!("Attached workspace file {rel}."), false);
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-                if let Ok(bytes) = std::fs::read(path) {
-                    if !self
-                        .attached_media
-                        .iter()
-                        .any(|m| m.name == name && m.size_bytes == size_bytes)
-                    {
-                        let b64 = encode_base64(&bytes);
-                        let mime = match ext.as_str() {
-                            "png" => "image/png",
-                            "webp" => "image/webp",
-                            "gif" => "image/gif",
-                            _ => "image/jpeg",
-                        };
-                        self.attached_media.push(harness_store::MediaAttachment {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            name: name.clone(),
-                            mime_type: mime.into(),
-                            data_base64: Some(b64),
-                            text_content: None,
-                            size_bytes,
-                        });
-                        self.set_toast(format!("Attached image {name} for Vision."), false);
-                    }
-                }
-            } else if ext == "pdf" {
-                let text_content = match harness_tools::extract_pdf_file_text(path, 20) {
-                    Ok(txt) if !txt.trim().is_empty() => txt,
-                    _ => format!(
-                        "[PDF file attached: {name} ({}) — no selectable text extracted]",
-                        fmt_bytes(size_bytes)
-                    ),
-                };
-                let pdf_b64 = if size_bytes <= 12 * 1024 * 1024 {
-                    std::fs::read(path).ok().map(|bytes| encode_base64(&bytes))
-                } else {
-                    None
-                };
-                self.attached_media.push(harness_store::MediaAttachment {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: name.clone(),
-                    mime_type: "application/pdf".into(),
-                    data_base64: pdf_b64,
-                    text_content: Some(text_content),
-                    size_bytes,
-                });
-                self.set_toast(format!("Attached PDF {name}."), false);
-            } else if let Ok(bytes) = std::fs::read(path) {
-                if is_img_ext || image::guess_format(&bytes).is_ok() {
-                    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                        let rgba = dyn_img.to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        let out_name = if ext == "png" {
-                            name.clone()
-                        } else {
-                            format!("{name}.png")
-                        };
-                        if self.push_rgba_image_attachment(w, h, rgba.into_raw(), Some(out_name)) {
-                            continue;
-                        }
-                    }
-                }
-                if let Some(txt) = decode_dropped_text(&bytes) {
-                    let capped: String = txt.chars().take(24_000).collect();
-                    self.attached_media.push(harness_store::MediaAttachment {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: name.clone(),
-                        mime_type: "text/plain".into(),
-                        data_base64: None,
-                        text_content: Some(capped),
-                        size_bytes,
-                    });
-                    self.set_toast(format!("Attached file {name}."), false);
-                } else {
-                    self.attached_media.push(harness_store::MediaAttachment {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        name: name.clone(),
-                        mime_type: "application/octet-stream".into(),
-                        data_base64: None,
-                        text_content: Some(format!(
-                            "[Binary file attached: {name} ({})]",
-                            fmt_bytes(size_bytes)
-                        )),
-                        size_bytes,
-                    });
-                    self.set_toast(format!("Attached binary file {name}."), false);
-                }
             }
         }
-        external_dir_to_open
+
+        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+            if let Ok(bytes) = std::fs::read(path) {
+                if !out
+                    .media
+                    .iter()
+                    .any(|m| m.name == name && m.size_bytes == size_bytes)
+                {
+                    let b64 = encode_base64(&bytes);
+                    let mime = match ext.as_str() {
+                        "png" => "image/png",
+                        "webp" => "image/webp",
+                        "gif" => "image/gif",
+                        _ => "image/jpeg",
+                    };
+                    out.media.push(harness_store::MediaAttachment {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: name.clone(),
+                        mime_type: mime.into(),
+                        data_base64: Some(b64),
+                        text_content: None,
+                        size_bytes,
+                    });
+                    out.toasts
+                        .push((format!("Attached image {name} for Vision."), false));
+                }
+            }
+        } else if ext == "pdf" {
+            let text_content = match harness_tools::extract_pdf_file_text(path, 20) {
+                Ok(txt) if !txt.trim().is_empty() => txt,
+                _ => format!(
+                    "[PDF file attached: {name} ({}) — no selectable text extracted]",
+                    fmt_bytes(size_bytes)
+                ),
+            };
+            let pdf_b64 = if size_bytes <= 12 * 1024 * 1024 {
+                std::fs::read(path).ok().map(|bytes| encode_base64(&bytes))
+            } else {
+                None
+            };
+            out.media.push(harness_store::MediaAttachment {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.clone(),
+                mime_type: "application/pdf".into(),
+                data_base64: pdf_b64,
+                text_content: Some(text_content),
+                size_bytes,
+            });
+            out.toasts.push((format!("Attached PDF {name}."), false));
+        } else if let Ok(bytes) = std::fs::read(path) {
+            if is_img_ext || image::guess_format(&bytes).is_ok() {
+                if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                    let rgba = dyn_img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let out_name = if ext == "png" {
+                        name.clone()
+                    } else {
+                        format!("{name}.png")
+                    };
+                    if let Some(media) =
+                        encode_rgba_png_attachment(w, h, rgba.into_raw(), Some(out_name))
+                    {
+                        let sb = media.size_bytes;
+                        let mname = media.name.clone();
+                        out.media.push(media);
+                        out.toasts.push((
+                            format!("Attached image {mname} ({}) for Vision.", fmt_bytes(sb)),
+                            false,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            if let Some(txt) = decode_dropped_text(&bytes) {
+                let capped: String = txt.chars().take(24_000).collect();
+                out.media.push(harness_store::MediaAttachment {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.clone(),
+                    mime_type: "text/plain".into(),
+                    data_base64: None,
+                    text_content: Some(capped),
+                    size_bytes,
+                });
+                out.toasts.push((format!("Attached file {name}."), false));
+            } else {
+                out.media.push(harness_store::MediaAttachment {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.clone(),
+                    mime_type: "application/octet-stream".into(),
+                    data_base64: None,
+                    text_content: Some(format!(
+                        "[Binary file attached: {name} ({})]",
+                        fmt_bytes(size_bytes)
+                    )),
+                    size_bytes,
+                });
+                out.toasts
+                    .push((format!("Attached binary file {name}."), false));
+            }
+        }
     }
+    out
 }
 
 pub fn resolve_model_display_name(snap: &UiSnapshot, model_id: &str) -> String {
@@ -1656,7 +1886,7 @@ fn decode_dropped_text(bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn try_read_win32_cf_dib() -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn try_read_win32_cf_dib() -> Option<(u32, u32, Vec<u8>)> {
     use image::ImageDecoder;
     use std::ffi::c_void;
 
@@ -1960,10 +2190,12 @@ mod tests {
     fn close_transient_popovers_and_is_busy_consolidate_ui_state() {
         let mut st = GuiState::new();
         st.show_model_popover = true;
+        st.show_token_monitor = true;
         st.show_status_popover = true;
         st.show_downloads_popover = true;
         st.close_transient_popovers();
         assert!(!st.show_model_popover);
+        assert!(!st.show_token_monitor);
         assert!(!st.show_status_popover);
         assert!(!st.show_downloads_popover);
 
@@ -2083,6 +2315,59 @@ mod tests {
         assert_eq!(
             classify_model_vendor("local::qwen3.5:9b", ProviderKind::LocalLlama),
             ("local", "Local")
+        );
+    }
+
+    #[test]
+    fn session_drafts_preserve_per_session_text_and_media() {
+        let mut st = GuiState::new();
+        st.sync_session_draft("sess-a");
+        st.prompt_text = "Draft for A".into();
+        st.attached_files.push("src/lib.rs".into());
+        st.attached_media.push(harness_store::MediaAttachment {
+            id: "m1".into(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: Some("abc".into()),
+            text_content: None,
+            size_bytes: 3,
+        });
+
+        st.sync_session_draft("sess-b");
+        assert!(st.prompt_text.is_empty());
+        assert!(st.attached_files.is_empty());
+        assert!(st.attached_media.is_empty());
+
+        st.prompt_text = "Draft for B".into();
+        st.sync_session_draft("sess-a");
+        assert_eq!(st.prompt_text, "Draft for A");
+        assert_eq!(st.attached_files, vec!["src/lib.rs".to_string()]);
+        assert_eq!(st.attached_media.len(), 1);
+        assert_eq!(st.attached_media[0].name, "shot.png");
+
+        st.sync_session_draft("sess-b");
+        assert_eq!(st.prompt_text, "Draft for B");
+    }
+
+    #[test]
+    fn next_favorite_model_cycles_and_wraps() {
+        assert_eq!(next_favorite_model(&[], "local::a"), None);
+        let favs = vec![
+            "local::qwen".to_string(),
+            "anthropic/claude-sonnet-4".to_string(),
+            "google/gemini-2.5-pro".to_string(),
+        ];
+        assert_eq!(
+            next_favorite_model(&favs, "unknown"),
+            Some("local::qwen".into())
+        );
+        assert_eq!(
+            next_favorite_model(&favs, "local::qwen"),
+            Some("anthropic/claude-sonnet-4".into())
+        );
+        assert_eq!(
+            next_favorite_model(&favs, "google/gemini-2.5-pro"),
+            Some("local::qwen".into())
         );
     }
 }

@@ -51,6 +51,22 @@ pub struct ModelCatalogEntry {
     pub antigravity_alias: Option<String>,
     #[serde(default)]
     pub requires_payment: bool,
+    #[serde(default)]
+    pub prompt_price_per_token: Option<f64>,
+    #[serde(default)]
+    pub completion_price_per_token: Option<f64>,
+}
+
+impl ModelCatalogEntry {
+    /// Returns true if this model incurs per-token or payment-required cloud costs.
+    pub fn is_paid_model(&self) -> bool {
+        if self.id.starts_with("local::") || self.id.ends_with(":free") {
+            return false;
+        }
+        self.requires_payment
+            || self.prompt_price_per_token.is_some_and(|p| p > 0.0)
+            || self.completion_price_per_token.is_some_and(|p| p > 0.0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +348,12 @@ pub struct LiveActivityStatus {
     pub live_tool_name: String,
     #[serde(default)]
     pub live_tool_output: String,
+    #[serde(default)]
+    pub live_prompt_tokens: u64,
+    #[serde(default)]
+    pub live_completion_tokens: u64,
+    #[serde(default)]
+    pub live_tokens_per_sec: f32,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -351,6 +373,9 @@ impl Default for LiveActivityStatus {
             completed_tools: Vec::new(),
             live_tool_name: String::new(),
             live_tool_output: String::new(),
+            live_prompt_tokens: 0,
+            live_completion_tokens: 0,
+            live_tokens_per_sec: 0.0,
             updated_at: Utc::now(),
         }
     }
@@ -476,6 +501,10 @@ pub struct Session {
     pub checkpoints: Vec<TurnCheckpoint>,
     #[serde(default)]
     pub artifacts: Vec<SessionArtifact>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -547,6 +576,52 @@ pub struct UiCustomization {
     /// Whether the 3-step first-run onboarding wizard has been completed or dismissed.
     #[serde(default = "default_true")]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
+    #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
+    #[serde(default)]
+    pub stage_width: Option<f32>,
+    #[serde(default)]
+    pub terminal_height: Option<f32>,
+    #[serde(default = "default_true")]
+    pub editor_line_numbers: bool,
+    #[serde(default = "default_true")]
+    pub editor_word_wrap: bool,
+    #[serde(default = "default_code_font_scale")]
+    pub code_font_scale: String,
+    #[serde(default = "default_ui_density")]
+    pub ui_density: String,
+    #[serde(default = "default_chat_width")]
+    pub chat_width: String,
+    #[serde(default = "default_ambient_glow")]
+    pub ambient_glow: String,
+    #[serde(default = "default_corner_style")]
+    pub corner_style: String,
+}
+
+fn default_code_font_scale() -> String {
+    "default".into()
+}
+
+fn default_ui_density() -> String {
+    "balanced".into()
+}
+
+fn default_chat_width() -> String {
+    "standard".into()
+}
+
+fn default_ambient_glow() -> String {
+    "subtle".into()
+}
+
+fn default_corner_style() -> String {
+    "rounded".into()
 }
 
 impl Default for UiCustomization {
@@ -563,6 +638,19 @@ impl Default for UiCustomization {
             enabled_modules: default_enabled_modules(),
             thinking_effort: default_thinking_effort(),
             onboarding_completed: true,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
+            sidebar_width: None,
+            stage_width: None,
+            terminal_height: None,
+            editor_line_numbers: true,
+            editor_word_wrap: true,
+            code_font_scale: default_code_font_scale(),
+            ui_density: default_ui_density(),
+            chat_width: default_chat_width(),
+            ambient_glow: default_ambient_glow(),
+            corner_style: default_corner_style(),
         }
     }
 }
@@ -574,6 +662,15 @@ pub struct OrchestratorConfig {
     pub executor_model_id: String,
     #[serde(default)]
     pub vision_model_id: String,
+    /// Optional explicit model override for `delegate_research` sub-agent (empty = Auto).
+    #[serde(default)]
+    pub research_model_id: String,
+    /// Optional explicit model override for `delegate_expert` sub-agent (empty = Auto).
+    #[serde(default)]
+    pub expert_model_id: String,
+    /// Optional explicit cloud model override for pre-turn auto-outsourcing (empty = Auto).
+    #[serde(default)]
+    pub outsource_model_id: String,
     pub review_before_execute: bool,
     pub auto_verify_after_edits: bool,
     pub max_autonomous_steps: usize,
@@ -586,6 +683,9 @@ impl Default for OrchestratorConfig {
             planner_model_id: "local::gemma4:12b".into(),
             executor_model_id: "local::qwen3.5:9b".into(),
             vision_model_id: String::new(),
+            research_model_id: String::new(),
+            expert_model_id: String::new(),
+            outsource_model_id: String::new(),
             review_before_execute: true,
             auto_verify_after_edits: true,
             max_autonomous_steps: 8,
@@ -678,6 +778,21 @@ pub struct AppSettings {
     /// Per-model local launch parameter overrides keyed by model ID.
     #[serde(default)]
     pub model_launch_presets: std::collections::BTreeMap<String, LocalModelPreset>,
+    /// Optional soft USD warning threshold per session inside the Token & Context Monitor.
+    #[serde(default)]
+    pub session_spend_warn_usd: Option<f64>,
+    /// Optional hard USD spend cap per session — blocks paid cloud/OpenRouter calls once reached.
+    #[serde(default)]
+    pub hard_budget_cap_usd: Option<f64>,
+    /// Optional per-session token ceiling — disables automatic cloud outsourcing once exceeded.
+    #[serde(default)]
+    pub session_token_budget: Option<u64>,
+    /// When true, automatic outsourcing and sub-agent selection never pick paid cloud/OpenRouter models.
+    #[serde(default)]
+    pub outsource_free_only: bool,
+    /// User-starred model IDs pinned to the top of Mode & Model and cycled via Ctrl+Shift+M.
+    #[serde(default)]
+    pub favorite_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -770,4 +885,20 @@ pub struct PersistedState {
     pub mcp_servers: Vec<McpServerEntry>,
     #[serde(default)]
     pub custom_models: Vec<ModelCatalogEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_customization_deserializes_legacy_json_with_defaults() {
+        let raw = r#"{"theme":"cinder_forge","accent_color":"cinder","font_scale":"default"}"#;
+        let ui: UiCustomization = serde_json::from_str(raw).expect("legacy json should parse");
+        assert_eq!(ui.code_font_scale, "default");
+        assert_eq!(ui.ui_density, "balanced");
+        assert_eq!(ui.chat_width, "standard");
+        assert_eq!(ui.ambient_glow, "subtle");
+        assert_eq!(ui.corner_style, "rounded");
+    }
 }

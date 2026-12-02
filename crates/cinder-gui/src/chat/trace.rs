@@ -1,7 +1,7 @@
 use super::draw_working_dots;
 use crate::markdown::{render_diff, render_resizable_text_box};
 use crate::theme::{
-    badge, ghost_button, request_smooth_anim_repaint, secondary_button, CinderPalette,
+    badge, ghost_button, request_smooth_anim_repaint, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 
@@ -359,32 +359,42 @@ pub(crate) fn format_antigravity_tool_step(
             }
         }
         "extract_pdf_text" => {
-            let rel = tc
+            let actual_rel = tc
                 .file_path
                 .as_deref()
                 .or_else(|| json_arg_str(&args, &["path", "file_path", "filepath"]))
-                .unwrap_or("document.pdf");
+                .filter(|s| !s.trim().is_empty());
+            let rel = actual_rel.unwrap_or("document.pdf");
             FormattedToolStep {
-                verb: "Analyzed",
+                verb: if is_error { "Failed PDF" } else { "Analyzed" },
                 badge_label: Some("PDF"),
                 badge_color: p.red,
                 subject: path_basename(rel),
                 suffix: String::new(),
-                rel_path_to_open: Some(rel.to_string()),
+                rel_path_to_open: actual_rel.map(str::to_string),
                 is_error,
             }
         }
         "edit_file" | "write_file" | "propose_edit" => {
-            let rel = tc
+            let actual_rel = tc
                 .file_path
                 .as_deref()
                 .or_else(|| json_arg_str(&args, &["path", "file_path", "filepath"]))
-                .unwrap_or("file");
+                .filter(|s| !s.trim().is_empty());
+            let rel = actual_rel.unwrap_or("file");
             let (bl, bc) = file_lang_badge(rel, p);
-            let verb = match tc.name.as_str() {
-                "write_file" => "Wrote",
-                "propose_edit" => "Proposed edit",
-                _ => "Edited",
+            let verb = if is_error {
+                match tc.name.as_str() {
+                    "write_file" => "Failed write",
+                    "propose_edit" => "Failed proposal",
+                    _ => "Failed edit",
+                }
+            } else {
+                match tc.name.as_str() {
+                    "write_file" => "Wrote",
+                    "propose_edit" => "Proposed edit",
+                    _ => "Edited",
+                }
             };
             FormattedToolStep {
                 verb,
@@ -392,7 +402,7 @@ pub(crate) fn format_antigravity_tool_step(
                 badge_color: bc,
                 subject: path_basename(rel),
                 suffix: count_diff_stats(tc.diff.as_deref()),
-                rel_path_to_open: Some(rel.to_string()),
+                rel_path_to_open: actual_rel.map(str::to_string),
                 is_error,
             }
         }
@@ -750,8 +760,8 @@ pub(crate) fn render_activity_and_thought_trace(
                             ui.add_space(2.0);
                             let th_exp_id =
                                 ui.make_persistent_id(("trace_thoughts_expanded", scope_id));
-                            let mut th_exp =
-                                ui.data(|d| d.get_temp::<bool>(th_exp_id).unwrap_or(false));
+                            let mut th_exp = ui
+                                .data(|d| d.get_temp::<bool>(th_exp_id).unwrap_or(!is_live));
                             let (th_hidden, th_start) =
                                 window_trace_slice(thought_steps.len(), 3, th_exp);
                             if thought_steps.len() > 4 {
@@ -837,8 +847,8 @@ pub(crate) fn render_activity_and_thought_trace(
                                 ui.spacing_mut().item_spacing.y = 3.0;
                                 let tool_exp_id =
                                     ui.make_persistent_id(("trace_tools_expanded", scope_id));
-                                let mut tool_exp =
-                                    ui.data(|d| d.get_temp::<bool>(tool_exp_id).unwrap_or(false));
+                                let mut tool_exp = ui
+                                    .data(|d| d.get_temp::<bool>(tool_exp_id).unwrap_or(!is_live));
                                 let (_, tool_start) = window_trace_slice(tools.len(), 5, tool_exp);
                                 let hidden_tools = (0..tool_start)
                                     .filter(|&i| tools[i].status == "completed")
@@ -991,21 +1001,45 @@ pub(crate) fn render_activity_and_thought_trace(
                                                 }
                                                 if let Some(ref rel) = step_fmt.rel_path_to_open {
                                                     ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(rel)
-                                                                .monospace()
-                                                                .small()
-                                                                .color(p.muted),
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if ghost_button(
+                                                                    ui,
+                                                                    p,
+                                                                    egui::RichText::new(
+                                                                        "Open in Editor",
+                                                                    )
+                                                                    .small()
+                                                                    .color(p.accent),
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    file_to_open =
+                                                                        Some(rel.clone());
+                                                                }
+                                                                ui.with_layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    rel,
+                                                                                )
+                                                                                .monospace()
+                                                                                .small()
+                                                                                .color(p.muted),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
                                                         );
-                                                        if secondary_button(
-                                                            ui,
-                                                            p,
-                                                            "Open in Editor",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            file_to_open = Some(rel.clone());
-                                                        }
                                                     });
                                                     ui.add_space(3.0);
                                                 }

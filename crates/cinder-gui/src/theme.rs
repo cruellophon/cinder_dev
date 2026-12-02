@@ -26,6 +26,12 @@ pub struct CinderPalette {
     pub red: Color32,
     pub purple: Color32,
     pub base_font_size: f32,
+    pub code_font_size: f32,
+    pub density_scale: f32,
+    pub chat_max_width: f32,
+    pub ambient_glow_mult: f32,
+    pub card_radius: u8,
+    pub control_radius: u8,
 }
 
 impl CinderPalette {
@@ -50,6 +56,12 @@ impl CinderPalette {
                 red: Color32::from_rgb(240, 82, 87),
                 purple: Color32::from_rgb(179, 136, 255),
                 base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
             },
             "carbon_midnight" => Self {
                 is_light: false,
@@ -70,6 +82,38 @@ impl CinderPalette {
                 red: Color32::from_rgb(240, 82, 87),
                 purple: Color32::from_rgb(179, 136, 255),
                 base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
+            },
+            "midnight_indigo" => Self {
+                is_light: false,
+                bg: Color32::from_rgb(10, 14, 24),
+                bg_sidebar: Color32::from_rgb(8, 11, 19),
+                bg_elev: Color32::from_rgb(15, 21, 35),
+                bg_card: Color32::from_rgb(21, 29, 46),
+                bg_hover: Color32::from_rgb(28, 38, 60),
+                border: Color32::from_rgb(26, 36, 56),
+                border_strong: Color32::from_rgb(44, 58, 86),
+                text: Color32::from_rgb(235, 240, 250),
+                muted: Color32::from_rgb(136, 152, 182),
+                accent: Color32::from_rgb(96, 165, 250),
+                accent_hot: Color32::from_rgb(147, 197, 253),
+                accent_soft: Color32::from_rgb(22, 38, 68),
+                green: Color32::from_rgb(61, 214, 140),
+                amber: Color32::from_rgb(250, 178, 72),
+                red: Color32::from_rgb(240, 86, 94),
+                purple: Color32::from_rgb(179, 136, 255),
+                base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
             },
             "nordic_slate" => Self {
                 is_light: false,
@@ -90,6 +134,38 @@ impl CinderPalette {
                 red: Color32::from_rgb(240, 82, 87),
                 purple: Color32::from_rgb(179, 136, 255),
                 base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
+            },
+            "evergreen_dark" => Self {
+                is_light: false,
+                bg: Color32::from_rgb(12, 18, 16),
+                bg_sidebar: Color32::from_rgb(9, 14, 12),
+                bg_elev: Color32::from_rgb(17, 25, 22),
+                bg_card: Color32::from_rgb(23, 33, 29),
+                bg_hover: Color32::from_rgb(31, 44, 39),
+                border: Color32::from_rgb(28, 41, 36),
+                border_strong: Color32::from_rgb(45, 64, 57),
+                text: Color32::from_rgb(232, 242, 237),
+                muted: Color32::from_rgb(136, 158, 148),
+                accent: Color32::from_rgb(34, 197, 138),
+                accent_hot: Color32::from_rgb(74, 222, 168),
+                accent_soft: Color32::from_rgb(18, 52, 40),
+                green: Color32::from_rgb(64, 214, 148),
+                amber: Color32::from_rgb(245, 176, 76),
+                red: Color32::from_rgb(236, 92, 96),
+                purple: Color32::from_rgb(174, 138, 250),
+                base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
             },
             "paper_light" => Self {
                 is_light: true,
@@ -110,6 +186,12 @@ impl CinderPalette {
                 red: Color32::from_rgb(206, 44, 52),
                 purple: Color32::from_rgb(122, 74, 218),
                 base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
             },
             // Default: "cinder_forge" — Calm Neutral Obsidian-Charcoal with Warm Cinder Glow
             _ => Self {
@@ -131,10 +213,33 @@ impl CinderPalette {
                 red: Color32::from_rgb(236, 92, 96),
                 purple: Color32::from_rgb(174, 138, 250),
                 base_font_size: 13.5,
+                code_font_size: 12.5,
+                density_scale: 1.0,
+                chat_max_width: 780.0,
+                ambient_glow_mult: 1.0,
+                card_radius: 12,
+                control_radius: 8,
             },
         };
 
         let (accent, accent_hot, accent_soft) = match ui.accent_color.as_str() {
+            "cinder" => (
+                if p.is_light {
+                    Color32::from_rgb(228, 86, 28)
+                } else {
+                    Color32::from_rgb(244, 113, 59)
+                },
+                if p.is_light {
+                    Color32::from_rgb(245, 118, 42)
+                } else {
+                    Color32::from_rgb(255, 166, 94)
+                },
+                if p.is_light {
+                    Color32::from_rgb(252, 232, 222)
+                } else {
+                    Color32::from_rgb(52, 32, 24)
+                },
+            ),
             "amber" => (
                 Color32::from_rgb(229, 153, 62),
                 Color32::from_rgb(255, 190, 107),
@@ -153,6 +258,15 @@ impl CinderPalette {
                     Color32::from_rgb(22, 38, 66)
                 },
             ),
+            "cyan" => (
+                Color32::from_rgb(14, 165, 203),
+                Color32::from_rgb(56, 201, 232),
+                if p.is_light {
+                    Color32::from_rgb(218, 245, 252)
+                } else {
+                    Color32::from_rgb(14, 46, 58)
+                },
+            ),
             "emerald" => (
                 Color32::from_rgb(16, 185, 129),
                 Color32::from_rgb(52, 211, 153),
@@ -169,6 +283,15 @@ impl CinderPalette {
                     Color32::from_rgb(236, 228, 254)
                 } else {
                     Color32::from_rgb(42, 28, 66)
+                },
+            ),
+            "rose" => (
+                Color32::from_rgb(236, 72, 122),
+                Color32::from_rgb(251, 113, 155),
+                if p.is_light {
+                    Color32::from_rgb(253, 226, 236)
+                } else {
+                    Color32::from_rgb(58, 22, 36)
                 },
             ),
             "mono" => (
@@ -195,10 +318,44 @@ impl CinderPalette {
         p.accent_soft = accent_soft;
 
         p.base_font_size = match ui.font_scale.as_str() {
+            "xs" => 11.5,
             "compact" => 12.5,
             "comfortable" => 15.0,
+            "xl" => 16.5,
+            "xxl" => 18.0,
             _ => 13.5,
         };
+        let code_delta = match ui.code_font_scale.as_str() {
+            "xs" => -2.5,
+            "small" => -1.75,
+            "large" => 0.5,
+            "xl" => 2.0,
+            _ => -1.0,
+        };
+        p.code_font_size = (p.base_font_size + code_delta).clamp(10.0, 22.0);
+        p.density_scale = match ui.ui_density.as_str() {
+            "compact" => 0.82,
+            "spacious" => 1.18,
+            _ => 1.0,
+        };
+        p.chat_max_width = match ui.chat_width.as_str() {
+            "narrow" => 640.0,
+            "wide" => 960.0,
+            "full" => 1320.0,
+            _ => 780.0,
+        };
+        p.ambient_glow_mult = match ui.ambient_glow.as_str() {
+            "off" => 0.0,
+            "vibrant" => 1.75,
+            _ => 1.0,
+        };
+        let (card_r, ctrl_r) = match ui.corner_style.as_str() {
+            "sharp" => (6_u8, 4_u8),
+            "soft" => (16_u8, 12_u8),
+            _ => (12_u8, 8_u8),
+        };
+        p.card_radius = card_r;
+        p.control_radius = ctrl_r;
         p
     }
 
@@ -214,27 +371,34 @@ impl CinderPalette {
     }
 
     pub fn card_frame(&self) -> Frame {
+        let mx = (16.0 * self.density_scale).round().clamp(10.0, 22.0) as i8;
+        let my = (13.0 * self.density_scale).round().clamp(8.0, 18.0) as i8;
         Frame::new()
             .fill(self.bg_elev)
             .stroke(Stroke::new(1.0_f32, self.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(16, 13))
+            .corner_radius(CornerRadius::same(self.card_radius))
+            .inner_margin(Margin::symmetric(mx, my))
     }
 
     pub fn subcard_frame(&self) -> Frame {
+        let mx = (12.0 * self.density_scale).round().clamp(8.0, 16.0) as i8;
+        let my = (9.0 * self.density_scale).round().clamp(6.0, 13.0) as i8;
         Frame::new()
             .fill(self.bg_card)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 9))
+            .corner_radius(CornerRadius::same(self.card_radius.saturating_sub(2).max(4)))
+            .inner_margin(Margin::symmetric(mx, my))
     }
 }
 
 pub fn paint_spatial_ambient_glow(painter: &egui::Painter, rect: egui::Rect, p: &CinderPalette) {
+    if p.ambient_glow_mult <= 0.001 {
+        return;
+    }
     let center = egui::pos2(rect.center().x, rect.top());
     let rx = rect.width() * 0.44;
     let ry = (rect.height() * 0.27).clamp(170.0, 280.0);
-    let peak_a = if p.is_light { 12.0_f32 } else { 22.0_f32 };
+    let peak_a = (if p.is_light { 12.0_f32 } else { 22.0_f32 }) * p.ambient_glow_mult;
     let rings: &[(f32, f32)] = &[
         (0.0, peak_a),
         (0.24, peak_a * 0.65),
@@ -558,44 +722,52 @@ pub fn apply_palette(ctx: &egui::Context, p: &CinderPalette) {
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
     visuals.hyperlink_color = p.accent_hot;
     visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.window_corner_radius = CornerRadius::same(p.card_radius.saturating_add(2));
     visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 10],
         blur: 28,
         spread: 0,
         color: Color32::from_black_alpha(if p.is_light { 26 } else { 88 }),
     };
-    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(p.control_radius.saturating_add(2));
+
+    let ctrl_r = CornerRadius::same(p.control_radius);
 
     visuals.widgets.noninteractive.bg_fill = p.bg_elev;
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = ctrl_r;
 
     visuals.widgets.inactive.bg_fill = p.bg_card;
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = ctrl_r;
 
     visuals.widgets.hovered.bg_fill = p.bg_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = ctrl_r;
 
     visuals.widgets.active.bg_fill = p.accent_soft;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = ctrl_r;
 
     visuals.widgets.open.bg_fill = p.bg_hover;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+    visuals.widgets.open.corner_radius = ctrl_r;
 
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.5);
+    style.spacing.item_spacing = egui::vec2(
+        (8.0 * p.density_scale).round(),
+        (7.0 * p.density_scale).round(),
+    );
+    style.spacing.button_padding = egui::vec2(
+        (10.0 * p.density_scale * 2.0).round() * 0.5,
+        (5.5 * p.density_scale * 2.0).round() * 0.5,
+    );
     style.spacing.indent = 16.0;
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.bar_width = 8.0;
@@ -612,15 +784,15 @@ pub fn apply_palette(ctx: &egui::Context, p: &CinderPalette) {
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::proportional(p.base_font_size - 0.5),
+        egui::FontId::proportional((p.base_font_size - 0.5).max(10.5)),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::proportional((p.base_font_size - 2.0).max(10.5)),
+        egui::FontId::proportional((p.base_font_size - 2.0).max(10.0)),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
-        egui::FontId::monospace((p.base_font_size - 1.0).max(11.0)),
+        egui::FontId::monospace(p.code_font_size),
     );
     style.text_styles.insert(
         egui::TextStyle::Heading,
@@ -666,7 +838,7 @@ pub fn input_frame(p: &CinderPalette, focused: bool) -> Frame {
     Frame::new()
         .fill(p.bg_sidebar)
         .stroke(border)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(p.control_radius))
         .inner_margin(Margin::symmetric(10, 6))
 }
 
@@ -730,6 +902,7 @@ pub fn ghost_button(
     text: impl Into<egui::WidgetText>,
 ) -> egui::Response {
     let widget_text: egui::WidgetText = text.into();
+    let corner = CornerRadius::same(p.control_radius.saturating_sub(1).max(3));
     let resp = ui
         .scope(|ui| {
             let vis = &mut ui.style_mut().visuals;
@@ -749,7 +922,7 @@ pub fn ghost_button(
                 egui::Button::new(widget_text)
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(corner)
                     .wrap_mode(egui::TextWrapMode::Extend),
             )
         })
@@ -762,10 +935,13 @@ pub fn ghost_button(
 
 /// Writes `text` directly to the OS clipboard as well as egui's internal clipboard state.
 pub fn copy_to_clipboard(ctx: &egui::Context, text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text.to_string());
-    }
-    ctx.copy_text(text.to_string());
+    let owned = text.to_string();
+    ctx.copy_text(owned.clone());
+    std::thread::spawn(move || {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(owned);
+        }
+    });
 }
 
 /// Records a transient copy confirmation timestamp for a button ID.
@@ -1257,8 +1433,109 @@ pub fn slim_slider_u32(
     changed
 }
 
+pub fn inline_icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        draw_icon(ui.painter(), rect, icon, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_label_button_impl(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    fg_idle: Color32,
+    fg_hover: Color32,
+    icon: Icon,
+    icon_size: f32,
+    icon_idle: Color32,
+    icon_hover: Color32,
+    trailing: bool,
+    fill_idle: Color32,
+    fill_hover: Color32,
+    stroke_idle: Stroke,
+    stroke_hover: Stroke,
+    corner_radius: CornerRadius,
+    pad: egui::Vec2,
+) -> egui::Response {
+    let widget_text: egui::WidgetText = text.into();
+    let galley = widget_text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let gap = 5.5_f32;
+    let total_w = (pad.x * 2.0 + galley.size().x + gap + icon_size).ceil();
+    let total_h = (galley.size().y.max(icon_size) + pad.y * 2.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if hovered { fill_hover } else { fill_idle };
+        let stroke = if hovered { stroke_hover } else { stroke_idle };
+        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+            ui.painter()
+                .rect(rect, corner_radius, fill, stroke, egui::StrokeKind::Inside);
+        }
+        let icon_col = if hovered { icon_hover } else { icon_idle };
+        let fg_col = if hovered { fg_hover } else { fg_idle };
+        let cy = rect.center().y;
+        let (icon_x, text_x) = if trailing {
+            (rect.right() - pad.x - icon_size * 0.5, rect.left() + pad.x)
+        } else {
+            (
+                rect.left() + pad.x + icon_size * 0.5,
+                rect.left() + pad.x + icon_size + gap,
+            )
+        };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(icon_x, cy),
+            egui::vec2(icon_size, icon_size),
+        );
+        draw_icon(ui.painter(), icon_rect, icon, icon_col);
+        let text_pos = egui::pos2(text_x, cy - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, fg_col);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn pill_button_with_icon(
+    ui: &mut egui::Ui,
+    p: &CinderPalette,
+    icon: Icon,
+    label: &str,
+    trailing: bool,
+) -> egui::Response {
+    let radius = if p.card_radius <= 6 {
+        CornerRadius::same(p.control_radius.saturating_add(2))
+    } else {
+        CornerRadius::same(16)
+    };
+    icon_label_button_impl(
+        ui,
+        egui::RichText::new(label).small().color(p.text),
+        p.text,
+        p.text,
+        icon,
+        13.0,
+        p.muted,
+        p.text,
+        trailing,
+        p.bg_elev,
+        p.bg_card,
+        Stroke::new(1.0_f32, p.border),
+        Stroke::new(1.0_f32, p.border_strong),
+        radius,
+        egui::vec2(12.0, 6.0),
+    )
+}
+
 pub fn primary_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui::Response {
     let text_color = p.on_accent_fg();
+    let corner = CornerRadius::same(p.control_radius);
     let resp = ui
         .scope(|ui| {
             let vis = &mut ui.style_mut().visuals;
@@ -1269,7 +1546,7 @@ pub fn primary_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui
                 egui::Button::new(egui::RichText::new(label).strong().color(text_color))
                     .fill(p.accent)
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(corner)
                     .wrap_mode(egui::TextWrapMode::Extend),
             )
         })
@@ -1280,7 +1557,36 @@ pub fn primary_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui
     resp
 }
 
+pub fn primary_button_with_icon(
+    ui: &mut egui::Ui,
+    p: &CinderPalette,
+    label: &str,
+    icon: Icon,
+    trailing: bool,
+) -> egui::Response {
+    let text_color = p.on_accent_fg();
+    let pad = ui.spacing().button_padding;
+    icon_label_button_impl(
+        ui,
+        egui::RichText::new(label).strong().color(text_color),
+        text_color,
+        text_color,
+        icon,
+        13.0,
+        text_color,
+        text_color,
+        trailing,
+        p.accent,
+        p.accent_hot,
+        Stroke::NONE,
+        Stroke::NONE,
+        CornerRadius::same(p.control_radius),
+        pad,
+    )
+}
+
 pub fn secondary_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui::Response {
+    let corner = CornerRadius::same(p.control_radius);
     let resp = ui
         .scope(|ui| {
             let vis = &mut ui.style_mut().visuals;
@@ -1294,7 +1600,7 @@ pub fn secondary_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> eg
                 egui::Button::new(egui::RichText::new(label).color(p.text))
                     .fill(p.bg_card)
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(corner)
                     .wrap_mode(egui::TextWrapMode::Extend),
             )
         })
@@ -1305,12 +1611,67 @@ pub fn secondary_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> eg
     resp
 }
 
+pub fn secondary_button_with_icon(
+    ui: &mut egui::Ui,
+    p: &CinderPalette,
+    label: &str,
+    icon: Icon,
+    trailing: bool,
+) -> egui::Response {
+    let pad = ui.spacing().button_padding;
+    icon_label_button_impl(
+        ui,
+        egui::RichText::new(label).color(p.text),
+        p.text,
+        p.text,
+        icon,
+        13.0,
+        p.muted,
+        p.text,
+        trailing,
+        p.bg_card,
+        p.bg_hover,
+        Stroke::NONE,
+        Stroke::new(1.0_f32, p.border_strong),
+        CornerRadius::same(p.control_radius),
+        pad,
+    )
+}
+
+pub fn ghost_button_with_icon(
+    ui: &mut egui::Ui,
+    p: &CinderPalette,
+    text: impl Into<egui::WidgetText>,
+    icon: Icon,
+    icon_color: Color32,
+    trailing: bool,
+) -> egui::Response {
+    icon_label_button_impl(
+        ui,
+        text,
+        p.muted,
+        p.text,
+        icon,
+        12.5,
+        icon_color,
+        icon_color,
+        trailing,
+        Color32::TRANSPARENT,
+        p.bg_hover,
+        Stroke::NONE,
+        Stroke::NONE,
+        CornerRadius::same(p.control_radius.saturating_sub(1).max(3)),
+        egui::vec2(7.0, 4.0),
+    )
+}
+
 pub fn danger_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui::Response {
+    let corner = CornerRadius::same(p.control_radius.saturating_sub(1).max(3));
     let resp = ui.add(
         egui::Button::new(egui::RichText::new(label).strong().color(Color32::WHITE))
             .fill(p.red)
             .stroke(Stroke::new(1.0_f32, p.red))
-            .corner_radius(CornerRadius::same(7))
+            .corner_radius(corner)
             .wrap_mode(egui::TextWrapMode::Extend),
     );
     if resp.hovered() {
@@ -1322,6 +1683,7 @@ pub fn danger_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui:
 pub fn quench_pill_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui::Response {
     let base_fill = Color32::from_rgba_unmultiplied(p.red.r(), p.red.g(), p.red.b(), 44);
     let hover_fill = Color32::from_rgba_unmultiplied(p.red.r(), p.red.g(), p.red.b(), 68);
+    let corner = CornerRadius::same(p.control_radius.saturating_sub(2).max(3));
     let resp = ui
         .scope(|ui| {
             let vis = &mut ui.style_mut().visuals;
@@ -1336,7 +1698,7 @@ pub fn quench_pill_button(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> 
                 egui::Button::new(egui::RichText::new(label).size(11.5).strong().color(p.red))
                     .fill(base_fill)
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(corner)
                     .wrap_mode(egui::TextWrapMode::Extend),
             )
         })
@@ -1464,26 +1826,24 @@ pub fn draw_cinder_flame(painter: &egui::Painter, center: egui::Pos2, r: f32, p:
     }
 }
 
-/// Request native VSync frame cadence while focused so active animations glide cleanly,
-/// backing off to 4 Hz when the window is in the background.
+/// Request a GPU-friendly ~15 Hz animation cadence while focused (backing off to 4 Hz
+/// in the background) so OpenGL SwapBuffers never fights a 100%-saturated local LLM GPU queue.
 pub fn request_smooth_anim_repaint(ctx: &egui::Context) {
     if ctx.input(|i| i.focused) {
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(66));
     } else {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
 
-/// Draw the Cinder glowing orb animated smoothly at native VSync when focused.
+/// Draw the Cinder glowing orb animated smoothly at ~15 Hz when focused.
 pub fn draw_cinder_orb_animated(
     ui: &mut egui::Ui,
     center: egui::Pos2,
     r: f32,
     p: &CinderPalette,
 ) {
-    if ui.ctx().input(|i| i.focused) {
-        ui.ctx().request_repaint();
-    }
+    request_smooth_anim_repaint(ui.ctx());
     draw_cinder_flame(ui.painter(), center, r, p);
 }
 
@@ -1548,15 +1908,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_all_five_themes_and_accents() {
+    fn builds_all_themes_and_accents() {
         for th in [
             "cinder_forge",
             "singularity_obsidian",
             "carbon_midnight",
+            "midnight_indigo",
             "nordic_slate",
+            "evergreen_dark",
             "paper_light",
         ] {
-            for acc in ["cinder", "amber", "blue", "emerald", "violet", "mono"] {
+            for acc in [
+                "cinder", "amber", "blue", "cyan", "emerald", "violet", "rose", "mono",
+            ] {
                 let ui = UiCustomization {
                     theme: th.into(),
                     accent_color: acc.into(),
@@ -1570,6 +1934,186 @@ mod tests {
                     assert!(!pal.is_light);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn visual_customization_scales_and_presets_resolve_cleanly() {
+        let font_sizes: Vec<f32> = ["xs", "compact", "default", "comfortable", "xl", "xxl"]
+            .iter()
+            .map(|&s| {
+                CinderPalette::from_ui(&UiCustomization {
+                    font_scale: s.into(),
+                    ..Default::default()
+                })
+                .base_font_size
+            })
+            .collect();
+        for w in font_sizes.windows(2) {
+            assert!(w[0] < w[1], "font_scale should strictly increase: {font_sizes:?}");
+        }
+
+        let code_sizes: Vec<f32> = ["xs", "small", "default", "large", "xl"]
+            .iter()
+            .map(|&s| {
+                CinderPalette::from_ui(&UiCustomization {
+                    code_font_scale: s.into(),
+                    ..Default::default()
+                })
+                .code_font_size
+            })
+            .collect();
+        for w in code_sizes.windows(2) {
+            assert!(w[0] < w[1], "code_font_scale should strictly increase: {code_sizes:?}");
+        }
+
+        assert!(
+            CinderPalette::from_ui(&UiCustomization {
+                ui_density: "compact".into(),
+                ..Default::default()
+            })
+            .density_scale
+                < CinderPalette::from_ui(&UiCustomization {
+                    ui_density: "spacious".into(),
+                    ..Default::default()
+                })
+                .density_scale
+        );
+
+        assert_eq!(
+            CinderPalette::from_ui(&UiCustomization {
+                chat_width: "narrow".into(),
+                ..Default::default()
+            })
+            .chat_max_width,
+            640.0
+        );
+        assert_eq!(
+            CinderPalette::from_ui(&UiCustomization {
+                chat_width: "full".into(),
+                ..Default::default()
+            })
+            .chat_max_width,
+            1320.0
+        );
+
+        assert_eq!(
+            CinderPalette::from_ui(&UiCustomization {
+                ambient_glow: "off".into(),
+                ..Default::default()
+            })
+            .ambient_glow_mult,
+            0.0
+        );
+        assert_eq!(
+            CinderPalette::from_ui(&UiCustomization {
+                ambient_glow: "vibrant".into(),
+                ..Default::default()
+            })
+            .ambient_glow_mult,
+            1.75
+        );
+
+        let sharp = CinderPalette::from_ui(&UiCustomization {
+            corner_style: "sharp".into(),
+            ..Default::default()
+        });
+        let soft = CinderPalette::from_ui(&UiCustomization {
+            corner_style: "soft".into(),
+            ..Default::default()
+        });
+        assert!(sharp.card_radius < soft.card_radius);
+        assert!(sharp.control_radius < soft.control_radius);
+
+        let unknown = CinderPalette::from_ui(&UiCustomization {
+            font_scale: "mystery".into(),
+            code_font_scale: "mystery".into(),
+            ui_density: "mystery".into(),
+            chat_width: "mystery".into(),
+            ambient_glow: "mystery".into(),
+            corner_style: "mystery".into(),
+            ..Default::default()
+        });
+        let def = CinderPalette::from_ui(&UiCustomization::default());
+        assert_eq!(unknown.base_font_size, def.base_font_size);
+        assert_eq!(unknown.code_font_size, def.code_font_size);
+        assert_eq!(unknown.density_scale, def.density_scale);
+        assert_eq!(unknown.chat_max_width, def.chat_max_width);
+        assert_eq!(unknown.ambient_glow_mult, def.ambient_glow_mult);
+        assert_eq!(unknown.card_radius, def.card_radius);
+        assert_eq!(unknown.control_radius, def.control_radius);
+    }
+
+    #[test]
+    fn icon_label_buttons_stay_single_line_in_horizontal_wrapped() {
+        let ctx = egui::Context::default();
+        let pal = CinderPalette::from_ui(&UiCustomization::default());
+        apply_palette(&ctx, &pal);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut rects = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(260.0, 300.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            rects.push(
+                                pill_button_with_icon(
+                                    ui,
+                                    &pal,
+                                    Icon::ArrowLeft,
+                                    "Control Hub",
+                                    false,
+                                )
+                                .rect,
+                            );
+                            rects.push(
+                                primary_button_with_icon(
+                                    ui,
+                                    &pal,
+                                    "Next",
+                                    Icon::ArrowRight,
+                                    true,
+                                )
+                                .rect,
+                            );
+                            rects.push(
+                                secondary_button_with_icon(
+                                    ui,
+                                    &pal,
+                                    "Open Appearance",
+                                    Icon::ArrowRight,
+                                    true,
+                                )
+                                .rect,
+                            );
+                            rects.push(
+                                ghost_button_with_icon(
+                                    ui,
+                                    &pal,
+                                    egui::RichText::new("Latest").small().color(pal.accent_hot),
+                                    Icon::ArrowDown,
+                                    pal.accent_hot,
+                                    false,
+                                )
+                                .rect,
+                            );
+                        });
+                    },
+                );
+            });
+        });
+        assert_eq!(rects.len(), 4);
+        for r in rects {
+            assert!(r.height() <= 36.0, "icon button wrapped unexpectedly: {r:?}");
+            assert!(r.width() > 40.0, "icon button too narrow: {r:?}");
         }
     }
 
@@ -1671,8 +2215,18 @@ mod tests {
 
     #[test]
     fn on_accent_fg_preserves_contrast_across_all_themes_and_accents() {
-        for theme in ["cinder_forge", "singularity_obsidian", "nordic_slate", "paper_light"] {
-            for accent in ["cinder", "amber", "blue", "emerald", "violet", "mono"] {
+        for theme in [
+            "cinder_forge",
+            "singularity_obsidian",
+            "carbon_midnight",
+            "midnight_indigo",
+            "nordic_slate",
+            "evergreen_dark",
+            "paper_light",
+        ] {
+            for accent in [
+                "cinder", "amber", "blue", "cyan", "emerald", "violet", "rose", "mono",
+            ] {
                 let ui = UiCustomization {
                     theme: theme.into(),
                     accent_color: accent.into(),

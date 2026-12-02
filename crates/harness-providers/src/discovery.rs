@@ -147,6 +147,8 @@ pub async fn sync_google_models(
             reachability_reason: "Pending verification".into(),
             antigravity_alias: Some(display_name),
             requires_payment: false,
+            prompt_price_per_token: None,
+            completion_price_per_token: None,
         });
     }
 
@@ -451,6 +453,8 @@ pub(crate) async fn sync_anthropic_models(
                 reachability_reason: "Verified reachable via live API".into(),
                 antigravity_alias: Some(display),
                 requires_payment: false,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
             });
         }
     }
@@ -496,6 +500,20 @@ pub fn is_openrouter_model_free(id: &str, item: &Value) -> bool {
     let prompt_price = parse_openrouter_price(item["pricing"].get("prompt"));
     let comp_price = parse_openrouter_price(item["pricing"].get("completion"));
     matches!((prompt_price, comp_price), (Some(p), Some(c)) if p <= 0.0 && c <= 0.0)
+}
+
+pub fn is_unsupported_openrouter_chat_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.ends_with(":batch")
+        || lower.contains(":batch")
+        || lower.contains(":realtime")
+        || lower.contains("embedding")
+        || lower.contains("moderation")
+        || lower.contains("whisper")
+        || lower.contains("tts")
+        || lower.contains("dall-e")
+        || lower.contains("image-gen")
 }
 
 pub fn openrouter_model_priority_rank(id: &str) -> (u8, u8, String) {
@@ -648,6 +666,8 @@ pub(crate) async fn sync_openrouter_models(
         },
         antigravity_alias: Some("OpenRouter Auto".into()),
         requires_payment: !has_credits,
+        prompt_price_per_token: None,
+        completion_price_per_token: None,
     };
 
     let mut free_entries: Vec<ModelCatalogEntry> = Vec::new();
@@ -660,15 +680,10 @@ pub(crate) async fn sync_openrouter_models(
         if id == "openrouter/auto" {
             continue;
         }
-        let lower_id = id.to_ascii_lowercase();
-        if lower_id.contains("embedding")
-            || lower_id.contains("moderation")
-            || lower_id.contains("whisper")
-            || lower_id.contains("tts")
-            || lower_id.contains("dall-e")
-        {
+        if is_unsupported_openrouter_chat_model(id) {
             continue;
         }
+        let lower_id = id.to_ascii_lowercase();
         if let Some(out_mods) = item["architecture"]["output_modalities"].as_array() {
             if !out_mods.is_empty()
                 && !out_mods
@@ -680,6 +695,8 @@ pub(crate) async fn sync_openrouter_models(
         }
 
         let is_free = is_openrouter_model_free(id, &item);
+        let prompt_price = parse_openrouter_price(item["pricing"].get("prompt"));
+        let completion_price = parse_openrouter_price(item["pricing"].get("completion"));
         let name = item["name"].as_str().unwrap_or(id).to_string();
         let ctx = item["context_length"].as_u64().unwrap_or(128_000);
         let supports_vision = item["architecture"]["input_modalities"]
@@ -755,6 +772,8 @@ pub(crate) async fn sync_openrouter_models(
             reachability_reason: reason,
             antigravity_alias: Some(name),
             requires_payment,
+            prompt_price_per_token: prompt_price,
+            completion_price_per_token: completion_price,
         };
         if is_free {
             free_entries.push(entry);
@@ -813,9 +832,26 @@ pub(crate) async fn sync_openai_compat_models(
                 reachability_reason: "Verified reachable via live API".into(),
                 antigravity_alias: Some(id.to_string()),
                 requires_payment: false,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
             });
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_openrouter_price;
+    use serde_json::json;
+
+    #[test]
+    fn parse_openrouter_price_accepts_numbers_and_numeric_strings() {
+        assert_eq!(parse_openrouter_price(Some(&json!("0.000003"))), Some(3e-6));
+        assert_eq!(parse_openrouter_price(Some(&json!(0.000015))), Some(1.5e-5));
+        assert_eq!(parse_openrouter_price(Some(&json!("0"))), Some(0.0));
+        assert_eq!(parse_openrouter_price(Some(&json!("free"))), None);
+        assert_eq!(parse_openrouter_price(None), None);
+    }
 }
 

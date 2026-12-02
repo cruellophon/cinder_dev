@@ -4,8 +4,8 @@ use crate::app_state::{
 use crate::backend::{BackendHandle, UiSnapshot};
 use crate::icons::{draw_icon, Icon};
 use crate::theme::{
-    bento_card_frame, quench_pill_button, segmented_control, segmented_control_colored,
-    slim_progress_bar, slim_slider_u32, toggle_switch, CinderPalette,
+    bento_card_frame, inline_icon, quench_pill_button, segmented_control,
+    segmented_control_colored, slim_progress_bar, slim_slider_u32, toggle_switch, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use harness_net::PrivacyMode;
@@ -27,19 +27,37 @@ fn bento_card_header(ui: &mut egui::Ui, p: &CinderPalette, icon: Icon, title: &s
 }
 
 fn bento_drill_link(ui: &mut egui::Ui, p: &CinderPalette, label: &str) -> egui::Response {
-    let rt = egui::RichText::new(label).small().color(p.accent_hot);
-    let resp = ui
-        .add(
-            egui::Label::new(rt)
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .selectable(false)
-                .sense(egui::Sense::click()),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let clean = label.trim_end_matches(" →");
+    let rt = egui::RichText::new(clean).small().color(p.accent_hot);
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let icon_size = 11.5_f32;
+    let gap = 4.0_f32;
+    let total_size = egui::vec2(
+        (galley.size().x + gap + icon_size).ceil(),
+        galley.size().y.max(icon_size).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(total_size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let text_pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, p.accent_hot);
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - icon_size * 0.5, rect.center().y),
+            egui::vec2(icon_size, icon_size),
+        );
+        draw_icon(ui.painter(), icon_rect, Icon::ArrowRight, p.accent_hot);
+        if resp.hovered() {
+            let y = rect.bottom() - 1.0;
+            ui.painter()
+                .hline(rect.x_range(), y, Stroke::new(1.0_f32, p.accent_hot));
+        }
+    }
     if resp.hovered() {
-        let y = resp.rect.bottom() - 1.0;
-        ui.painter()
-            .hline(resp.rect.x_range(), y, Stroke::new(1.0_f32, p.accent_hot));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
@@ -143,10 +161,7 @@ pub(super) fn render_bento_control_hub(
                     if bento_drill_link(
                         ui,
                         p,
-                        &format!(
-                            "{} blocked · Audit Log →",
-                            audit.external_requests_blocked
-                        ),
+                        &format!("{} blocked · Audit Log", audit.external_requests_blocked),
                     )
                     .on_hover_text(format!(
                         "{} loopback requests recorded",
@@ -318,7 +333,7 @@ pub(super) fn render_bento_control_hub(
                 });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if bento_drill_link(ui, p, "API Keys & Quotas →").clicked() {
+                    if bento_drill_link(ui, p, "API Keys & Quotas").clicked() {
                         state.open_models_settings(ModelsSubTab::Providers);
                     }
                 });
@@ -455,19 +470,12 @@ pub(super) fn render_bento_control_hub(
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    let preview_resp = ui
-                        .add(
-                            egui::Label::new(
-                                egui::RichText::new("Instant live preview")
-                                    .small()
-                                    .color(p.muted),
-                            )
-                            .selectable(false)
-                            .sense(egui::Sense::click()),
+                    if bento_drill_link(ui, p, "Fonts, Themes & Layout")
+                        .on_hover_text(
+                            "Open Appearance settings (6 colorways, 8 accents, font & code size, density, width, corners)",
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Open Full Appearance settings (font scale, token metrics, mono accent)");
-                    if preview_resp.clicked() {
+                        .clicked()
+                    {
                         state.open_settings(SettingsTab::General);
                     }
                 });
@@ -580,7 +588,7 @@ pub(super) fn render_bento_control_hub(
                 });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if bento_drill_link(ui, p, "GGUF Vault & HF Downloads →").clicked() {
+                    if bento_drill_link(ui, p, "GGUF Vault & HF Downloads").clicked() {
                         state.open_models_settings(ModelsSubTab::Vault);
                     }
                 });
@@ -658,7 +666,7 @@ pub(super) fn render_bento_control_hub(
                     if bento_drill_link(
                         ui,
                         p,
-                        &format!("Allowed CLI Runtimes ({enabled_rt_cnt}) →"),
+                        &format!("Allowed CLI Runtimes ({enabled_rt_cnt})"),
                     )
                     .clicked()
                     {
@@ -738,12 +746,12 @@ pub(super) fn render_bento_control_hub(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let suffix = if meta.is_empty() {
-                                            "→".to_string()
-                                        } else {
-                                            format!("{meta} →")
-                                        };
-                                        ui.label(egui::RichText::new(suffix).small().color(col));
+                                        inline_icon(ui, Icon::ArrowRight, 12.0, col);
+                                        if !meta.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(meta).small().color(col),
+                                            );
+                                        }
                                     },
                                 );
                             });

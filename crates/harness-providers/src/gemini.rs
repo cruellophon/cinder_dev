@@ -228,11 +228,14 @@ pub(crate) async fn complete_gemini(
         .header("x-goog-api-key", api_key.trim())
         .json(&body);
 
-    let resp = tokio::time::timeout(Duration::from_secs(45), http_req.send())
+    let (first_byte_timeout, chunk_stall_timeout) =
+        crate::adaptive_timeouts_for_request(&req.model_id, false);
+    let resp = tokio::time::timeout(first_byte_timeout, http_req.send())
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "Gemini API request timed out after 45s for model '{}'",
+                "Gemini API request timed out after {}s for model '{}'",
+                first_byte_timeout.as_secs(),
                 req.model_id
             )
         })??;
@@ -244,6 +247,7 @@ pub(crate) async fn complete_gemini(
         anyhow::bail!("Gemini API HTTP {status}: {text}");
     }
 
+    let stream_start = Instant::now();
     let mut text_out = String::new();
     let mut thought_out = String::new();
     let mut tool_calls = Vec::new();
@@ -252,16 +256,23 @@ pub(crate) async fn complete_gemini(
     let mut thinking_tokens = 0u64;
     let mut buf: Vec<u8> = Vec::new();
     let mut raw_body: Vec<u8> = Vec::new();
+    let mut saw_any_chunk = false;
     let mut saw_sse_data = false;
     let mut last_flush = Instant::now();
     let mut stream = resp.bytes_stream();
 
     loop {
-        let next_item = tokio::time::timeout(Duration::from_secs(45), stream.next())
+        let active_timeout = if saw_any_chunk {
+            chunk_stall_timeout
+        } else {
+            first_byte_timeout
+        };
+        let next_item = tokio::time::timeout(active_timeout, stream.next())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
-                    "Gemini API stream stalled (timed out after 45s) for model '{}'",
+                    "Gemini API stream stalled (timed out after {}s) for model '{}'",
+                    active_timeout.as_secs(),
                     req.model_id
                 )
             })?;
@@ -269,6 +280,7 @@ pub(crate) async fn complete_gemini(
             break;
         };
         let chunk = chunk?;
+        saw_any_chunk = true;
         if !saw_sse_data {
             raw_body.extend_from_slice(&chunk);
         }
@@ -305,7 +317,16 @@ pub(crate) async fn complete_gemini(
         }
 
         if any_delta && last_flush.elapsed() >= Duration::from_millis(45) {
-            store.update_activity_deltas(&thought_out, &text_out).await;
+            let reported = completion_tokens + thinking_tokens;
+            let est_comp_tok = if reported > 0 {
+                reported
+            } else {
+                ((text_out.len() + thought_out.len()) / 4).max(1) as u64
+            };
+            let live_tps = est_comp_tok as f32 / stream_start.elapsed().as_secs_f32().max(0.2);
+            store
+                .update_activity_stream_metrics(&thought_out, &text_out, est_comp_tok, live_tps)
+                .await;
             last_flush = Instant::now();
         }
     }
@@ -362,7 +383,16 @@ pub(crate) async fn complete_gemini(
         }
     }
 
-    store.update_activity_deltas(&thought_out, &text_out).await;
+    let reported = completion_tokens + thinking_tokens;
+    let est_comp_tok = if reported > 0 {
+        reported
+    } else {
+        ((text_out.len() + thought_out.len()) / 4).max(1) as u64
+    };
+    let live_tps = est_comp_tok as f32 / stream_start.elapsed().as_secs_f32().max(0.2);
+    store
+        .update_activity_stream_metrics(&thought_out, &text_out, est_comp_tok, live_tps)
+        .await;
 
     Ok((
         CompletionResponse {

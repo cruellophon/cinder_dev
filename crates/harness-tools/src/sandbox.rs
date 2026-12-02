@@ -709,14 +709,22 @@ pub fn analyze_pdf_text_structure(
     total_pages: usize,
     extracted_pages: usize,
 ) -> PdfStructuredSummary {
-    let task_re = regex::Regex::new(
-        r"(?i)\b(?:aufgabe|exercise|task|problem)\s+\d+(?:\s*\([a-z0-9]+\))?",
-    )
-    .ok();
-    let file_re = regex::Regex::new(
-        r"(?i)\b([A-Za-z0-9][A-Za-z0-9_.\-]{1,80}\.(?:rkt|py|java|tex|typ|c|cpp|rs|pdf|zip))\b",
-    )
-    .ok();
+    static TASK_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    static FILE_RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let task_re = TASK_RE
+        .get_or_init(|| {
+            regex::Regex::new(r"(?i)\b(?:aufgabe|exercise|task|problem)\s+\d+(?:\s*\([a-z0-9]+\))?")
+                .ok()
+        })
+        .as_ref();
+    let file_re = FILE_RE
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)\b([A-Za-z0-9][A-Za-z0-9_.\-]{1,80}\.(?:rkt|py|java|tex|typ|c|cpp|rs|pdf|zip))\b",
+            )
+            .ok()
+        })
+        .as_ref();
 
     let mut tasks = Vec::new();
     let mut submission_files = Vec::new();
@@ -725,7 +733,7 @@ pub fn analyze_pdf_text_structure(
         if trimmed.is_empty() || trimmed.starts_with("--- Page ") {
             continue;
         }
-        if let Some(ref re) = task_re {
+        if let Some(re) = task_re {
             if let Some(m) = re.find(trimmed) {
                 let snippet: String = trimmed[m.start()..].chars().take(90).collect();
                 let item = snippet.trim().to_string();
@@ -735,7 +743,7 @@ pub fn analyze_pdf_text_structure(
                 }
             }
         }
-        if let Some(ref re) = file_re {
+        if let Some(re) = file_re {
             for cap in re.captures_iter(trimmed) {
                 if let Some(m) = cap.get(1) {
                     let fname = m.as_str().to_string();

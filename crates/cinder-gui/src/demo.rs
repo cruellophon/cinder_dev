@@ -238,6 +238,8 @@ fn build_demo_session(preset: DemoPreset, ws_path: &str) -> Session {
         pending_fallback: None,
         checkpoints,
         artifacts: Vec::new(),
+        pinned: false,
+        archived: false,
         created_at: now - chrono::Duration::minutes(5),
         updated_at: now,
     }
@@ -299,6 +301,11 @@ fn build_demo_persisted_state(
             automations_windows_toast: false,
             local_kv_cache_type: "q8_0".to_string(),
             model_launch_presets: std::collections::BTreeMap::new(),
+            session_spend_warn_usd: None,
+            hard_budget_cap_usd: None,
+            session_token_budget: None,
+            outsource_free_only: false,
+            favorite_models: Vec::new(),
         },
         workspaces: vec![WorkspaceEntry {
             id: "demo-ws-1".into(),
@@ -431,6 +438,9 @@ pub fn build_demo_snapshot(preset: DemoPreset, theme: &str) -> crate::backend::U
             message_count: s.messages.len(),
             updated_at: s.updated_at,
             message_texts: s.messages.iter().map(|m| m.content.clone()).collect(),
+            pinned: s.pinned,
+            archived: s.archived,
+            estimated_cost_usd: 0.0,
         })
         .collect();
 
@@ -439,15 +449,15 @@ pub fn build_demo_snapshot(preset: DemoPreset, theme: &str) -> crate::backend::U
         workspaces: persisted.workspaces,
         sessions,
         active_session,
-        workspace_tree: vec![WorkspaceFileNode {
+        workspace_tree: Arc::new(vec![WorkspaceFileNode {
             name: "README.md".into(),
             rel_path: "README.md".into(),
             is_dir: false,
             size_bytes: 96,
             extension: "md".into(),
-        }],
+        }]),
         scratch_files: Vec::new(),
-        vault: VaultIndex::default(),
+        vault: Arc::new(VaultIndex::default()),
         git_status: GitWorkspaceStatus {
             is_repo: false,
             branch: "main".into(),
@@ -473,13 +483,14 @@ pub fn build_demo_snapshot(preset: DemoPreset, theme: &str) -> crate::backend::U
                 vram_free_mb: 7988,
                 driver_version: "560.94".into(),
                 backend: "CUDA".into(),
+                utilization_pct: Some(34),
             }],
             primary_vram_mb: 12288,
             drives: Vec::new(),
             probed_at: now,
         },
         local_models: Vec::new(),
-        cloud_catalog: Vec::new(),
+        cloud_catalog: Arc::new(Vec::new()),
         cloud_quotas: Vec::new(),
         custom_models: persisted.custom_models,
         mcp_servers: persisted.mcp_servers,
@@ -529,17 +540,18 @@ pub fn build_demo_snapshot(preset: DemoPreset, theme: &str) -> crate::backend::U
             entries: Vec::new(),
         },
         live_activity: LiveActivityStatus::default(),
-        toolchains: Vec::new(),
-        plugins_catalog: Vec::new(),
-        project_deps: ProjectDependenciesOverview {
+        toolchains: Arc::new(Vec::new()),
+        plugins_catalog: Arc::new(Vec::new()),
+        project_deps: Arc::new(ProjectDependenciesOverview {
             workspace_path: ws_dir.to_string_lossy().to_string(),
             detected_ecosystems: Vec::new(),
             installed_by_manager: HashMap::new(),
             allowlist: Vec::new(),
-        },
+        }),
         install_jobs: Vec::new(),
         scheduled_jobs: Vec::new(),
         automation_runs: Vec::new(),
         unread_inbox_count: 0,
+        vram_history: vec![3900, 4100, 4250, 4300],
     }
 }

@@ -17,11 +17,12 @@ use crate::app_state::{
     resolve_model_display_name, GuiState, ModelsSubTab, SettingsTab, StageTab, TurnErrorKind,
 };
 use crate::backend::BackendHandle;
+use crate::icons::Icon;
 use crate::markdown::{render_diff, render_markdown};
 use crate::theme::{
     badge, copy_to_clipboard, danger_button, draw_cinder_orb_animated, draw_working_indicator,
-    ghost_button, input_frame, primary_button, request_smooth_anim_repaint, secondary_button,
-    CinderPalette,
+    ghost_button, ghost_button_with_icon, inline_icon, input_frame, primary_button,
+    request_smooth_anim_repaint, secondary_button, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use harness_store::AgentMode;
@@ -108,7 +109,110 @@ pub fn render_chat_column(
 
     // Centered readable column metrics; dock bottom banners & composer before message stream
     let panel_w = ui.max_rect().width().max(280.0);
-    let col_w = (panel_w - 48.0).clamp(320.0, 780.0);
+    let col_w = (panel_w - 48.0).clamp(320.0, p.chat_max_width);
+
+    if state.show_chat_find {
+        ui.add_space(6.0);
+        with_centered_column(ui, panel_w, col_w, |ui| {
+            Frame::new()
+                .fill(p.bg_elev)
+                .stroke(Stroke::new(1.0_f32, p.accent.gamma_multiply(0.75)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(egui::RichText::new("Find:").small().strong().color(p.text));
+                        let find_id = ui.make_persistent_id("chat_find_input");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.chat_find_query)
+                                .id(find_id)
+                                .hint_text("Search messages in this thread...")
+                                .desired_width(220.0),
+                        );
+                        if state.chat_find_focus_req {
+                            resp.request_focus();
+                            state.chat_find_focus_req = false;
+                        }
+                        if resp.changed() {
+                            state.chat_find_match_idx = 0;
+                        }
+                        let q_low = state.chat_find_query.trim().to_ascii_lowercase();
+                        let matches: Vec<String> = if q_low.is_empty() {
+                            Vec::new()
+                        } else {
+                            sess.messages
+                                .iter()
+                                .filter(|m| {
+                                    m.content.to_ascii_lowercase().contains(&q_low)
+                                        || m.thinking
+                                            .as_deref()
+                                            .is_some_and(|t| t.to_ascii_lowercase().contains(&q_low))
+                                })
+                                .map(|m| m.id.clone())
+                                .collect()
+                        };
+                        if !q_low.is_empty() && state.chat_find_match_idx >= matches.len() {
+                            state.chat_find_match_idx = 0;
+                        }
+                        if resp.changed() && !matches.is_empty() {
+                            state.chat_find_scroll_to_msg =
+                                Some(matches[state.chat_find_match_idx].clone());
+                        }
+                        let count_lbl = if q_low.is_empty() {
+                            String::new()
+                        } else if matches.is_empty() {
+                            "0 matches".to_string()
+                        } else {
+                            format!("{} / {}", state.chat_find_match_idx + 1, matches.len())
+                        };
+                        if !count_lbl.is_empty() {
+                            ui.label(egui::RichText::new(count_lbl).small().color(p.muted));
+                        }
+                        let nav_prev = secondary_button(ui, p, "Prev");
+                        let nav_next = secondary_button(ui, p, "Next");
+                        let enter_next = resp.has_focus()
+                            && ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                        let shift_enter_prev = resp.has_focus()
+                            && ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.shift);
+                        if !matches.is_empty() && (nav_next.clicked() || enter_next) {
+                            state.chat_find_match_idx =
+                                (state.chat_find_match_idx + 1) % matches.len();
+                            state.chat_find_scroll_to_msg =
+                                Some(matches[state.chat_find_match_idx].clone());
+                        }
+                        if !matches.is_empty() && (nav_prev.clicked() || shift_enter_prev) {
+                            state.chat_find_match_idx = if state.chat_find_match_idx == 0 {
+                                matches.len() - 1
+                            } else {
+                                state.chat_find_match_idx - 1
+                            };
+                            state.chat_find_scroll_to_msg =
+                                Some(matches[state.chat_find_match_idx].clone());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_button(ui, p, egui::RichText::new("Close").small()).clicked() {
+                                state.show_chat_find = false;
+                                state.chat_find_query.clear();
+                                state.chat_find_scroll_to_msg = None;
+                            }
+                            if has_messages
+                                && ghost_button(
+                                    ui,
+                                    p,
+                                    egui::RichText::new("Export .md").small().color(p.muted),
+                                )
+                                .on_hover_text("Save this conversation as a Markdown file")
+                                .clicked()
+                            {
+                                backend.export_session_markdown(sess.id.clone());
+                            }
+                        });
+                    });
+                });
+        });
+    }
 
     if !is_standalone
         && !snap.workspace_instruction_files.is_empty()
@@ -164,13 +268,16 @@ pub fn render_chat_column(
                         ui.spacing_mut().item_spacing.x = 6.0;
                         badge(ui, "SCRATCHPAD", p.amber, p.bg_card);
                         for f in &snap.scratch_files {
-                            if ghost_button(
+                            if ghost_button_with_icon(
                                 ui,
                                 p,
-                                egui::RichText::new(format!("{} ↓", f.rel_path))
+                                egui::RichText::new(&f.rel_path)
                                     .small()
                                     .monospace()
                                     .color(p.text),
+                                Icon::Download,
+                                p.muted,
+                                true,
                             )
                             .on_hover_text("Save copy of this scratchpad file to disk")
                             .clicked()
@@ -245,7 +352,8 @@ pub fn render_chat_column(
                                             let note = std::mem::take(&mut state.question_custom_text);
                                             state.selected_question_opts.clear();
                                             state.last_turn_error = None;
-    state.is_generating = true;
+                                            state.is_generating = true;
+                                            state.turn_started_at = Some(std::time::Instant::now());
                                             clear_pending_question = true;
                                             backend.answer_question(
                                                 sess.id.clone(),
@@ -270,7 +378,8 @@ pub fn render_chat_column(
                                         let txt = std::mem::take(&mut state.question_custom_text);
                                         state.selected_question_opts.clear();
                                         state.last_turn_error = None;
-    state.is_generating = true;
+                                        state.is_generating = true;
+                                        state.turn_started_at = Some(std::time::Instant::now());
                                         clear_pending_question = true;
                                         backend.answer_question(sess.id.clone(), Vec::new(), txt);
                                     }
@@ -325,7 +434,8 @@ pub fn render_chat_column(
                                         state.selected_question_opts.clear();
                                         state.question_custom_text.clear();
                                         state.last_turn_error = None;
-    state.is_generating = true;
+                                        state.is_generating = true;
+                                        state.turn_started_at = Some(std::time::Instant::now());
                                         clear_pending_question = true;
                                         backend.answer_question(sess.id.clone(), opts, txt);
                                     }
@@ -353,13 +463,15 @@ pub fn render_chat_column(
                                     |ui| {
                                         if danger_button(ui, p, "Reject").clicked() {
                                             state.last_turn_error = None;
-    state.is_generating = true;
+                                            state.is_generating = true;
+                                            state.turn_started_at = Some(std::time::Instant::now());
                                             clear_pending_approval = true;
                                             backend.approve_tool(sess.id.clone(), false);
                                         }
                                         if primary_button(ui, p, "Approve & Continue").clicked() {
                                             state.last_turn_error = None;
-    state.is_generating = true;
+                                            state.is_generating = true;
+                                            state.turn_started_at = Some(std::time::Instant::now());
                                             clear_pending_approval = true;
                                             backend.approve_tool(sess.id.clone(), true);
                                         }
@@ -679,7 +791,9 @@ pub fn render_chat_column(
                                     {
                                         if secondary_button(ui, p, "Retry Turn").clicked() {
                                             state.last_turn_error = None;
-    state.is_generating = true;
+                                            state.is_generating = true;
+                                            state.turn_started_at =
+                                                Some(std::time::Instant::now());
                                             dismiss_err = true;
                                             backend.rewind_chat(sess.id.clone(), last_u, false, true);
                                         }
@@ -690,6 +804,87 @@ pub fn render_chat_column(
                         if !dismiss_err {
                             state.last_turn_error = Some(err_card);
                         }
+                    }
+                }
+
+                // Cloud -> Local >=75% context handoff warning banner
+                let handoff_active_id = if sess.mode == AgentMode::Orchestrator {
+                    snap.settings.orchestrator.planner_model_id.as_str()
+                } else {
+                    snap.settings.active_model_id.as_str()
+                };
+                if handoff_active_id.starts_with("local::")
+                    && !state.is_busy()
+                    && !state.dismissed_handoff_sessions.contains(&sess.id)
+                    && sess.messages.len() >= 2
+                {
+                    let mem_chars = snap.memory.user_chars + snap.memory.workspace_chars;
+                    let local_budget = harness_core::estimate_session_context_budget(
+                        &sess,
+                        &snap.workspace_rules,
+                        mem_chars,
+                        snap.settings.local_ctx_size as usize,
+                    );
+                    if local_budget.pct >= 0.75 {
+                        let had_cloud = sess.messages.iter().any(|m| {
+                            m.role == "assistant"
+                                && m.model_id
+                                    .as_deref()
+                                    .is_some_and(|id| !id.is_empty() && !id.starts_with("local::"))
+                        });
+                        let pct_i = (local_budget.pct * 100.0).min(999.0).round() as usize;
+                        let msg_txt = if had_cloud {
+                            format!(
+                                "Cloud -> Local context is at {pct_i}% of {}k local ctx — long history will slow prefill or auto-truncate.",
+                                snap.settings.local_ctx_size / 1024
+                            )
+                        } else {
+                            format!(
+                                "Local context is at {pct_i}% of {}k ctx — compacting or forking keeps local replies fast.",
+                                snap.settings.local_ctx_size / 1024
+                            )
+                        };
+                        Frame::new()
+                            .fill(p.bg_elev)
+                            .stroke(Stroke::new(1.0_f32, p.amber))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    badge(
+                                        ui,
+                                        &format!("LOCAL CTX {pct_i}%"),
+                                        p.amber,
+                                        p.bg_card,
+                                    );
+                                    ui.label(egui::RichText::new(msg_txt).small().color(p.text));
+                                    if primary_button(ui, p, "Compact Context").clicked() {
+                                        backend.compact_context(sess.id.clone());
+                                    }
+                                    if secondary_button(ui, p, "Fork Fresh").clicked() {
+                                        if sess.workspace_path.trim().is_empty() {
+                                            backend.create_standalone_session(None);
+                                        } else {
+                                            backend.create_session(
+                                                None,
+                                                Some(sess.workspace_path.clone()),
+                                            );
+                                        }
+                                    }
+                                    if ghost_button(
+                                        ui,
+                                        p,
+                                        egui::RichText::new("Dismiss").small().color(p.muted),
+                                    )
+                                    .clicked()
+                                    {
+                                        state.dismissed_handoff_sessions.insert(sess.id.clone());
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
                     }
                 }
 
@@ -874,11 +1069,21 @@ pub fn render_chat_column(
         let busy = state.is_busy();
         let live_elapsed = state.format_elapsed_since_turn_start();
         let mut mark_plan_approved = false;
-        egui::ScrollArea::vertical()
+        let force_scroll_frames = state.chat_scroll_to_bottom_frames > 0;
+        if state.chat_scroll_to_bottom_frames > 0 {
+            state.chat_scroll_to_bottom_frames -= 1;
+        }
+        let follow_bottom = state.chat_auto_follow || force_scroll_frames;
+        let prev_scroll_id = ui.make_persistent_id(("chat_stream_prev_scroll", &sess.id));
+        let (prev_off_y, prev_max_y) = ui
+            .data(|d| d.get_temp::<(f32, f32)>(prev_scroll_id))
+            .unwrap_or((0.0, 0.0));
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt(("chat_stream_scroll", &sess.id))
             .max_height(stream_max_h)
             .auto_shrink([false, false])
-            .stick_to_bottom(busy)
+            .animated(false)
+            .stick_to_bottom(follow_bottom)
             .show(ui, |ui| {
                 ui.add_space(14.0);
                 with_centered_column(ui, panel_w, col_w, |ui| {
@@ -1022,11 +1227,7 @@ pub fn render_chat_column(
                                                         if in_exec { p.green } else { p.accent_hot },
                                                         p.bg_elev,
                                                     );
-                                                    ui.label(
-                                                        egui::RichText::new("→")
-                                                            .small()
-                                                            .color(p.muted),
-                                                    );
+                                                    inline_icon(ui, Icon::ArrowRight, 12.0, p.muted);
                                                     badge(
                                                         ui,
                                                         if in_exec {
@@ -1041,7 +1242,7 @@ pub fn render_chat_column(
                                                     let phase_tag = match act.phase.as_str() {
                                                         "summarizing" => "SUMMARIZING",
                                                         "thinking" => "WORKING",
-                                                        "" => "ACTIVE",
+                                                        "" | "idle" => "STARTING",
                                                         other => other,
                                                     };
                                                     badge(
@@ -1111,6 +1312,7 @@ pub fn render_chat_column(
                                                 egui::ScrollArea::vertical()
                                                     .id_salt(("live_shell_scroll", &sess.id))
                                                     .max_height(150.0)
+                                                    .animated(false)
                                                     .stick_to_bottom(true)
                                                     .show(ui, |ui| {
                                                         ui.add(
@@ -1148,8 +1350,68 @@ pub fn render_chat_column(
                             });
                         ui.add_space(10.0);
                     }
+                    if force_scroll_frames {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    }
                 });
             });
+        let max_y = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
+        let cur_y = scroll_out.state.offset.y.clamp(0.0, max_y);
+        let dist_bottom = (max_y - cur_y).max(0.0);
+        let hovered_scroll_up = ctx
+            .pointer_hover_pos()
+            .is_some_and(|pos| scroll_out.inner_rect.contains(pos))
+            && ctx.input(|i| i.raw_scroll_delta.y > 1.0);
+        let dragged_up = (cur_y + 6.0 < prev_off_y) && (max_y >= prev_max_y - 1.0);
+        if !force_scroll_frames && max_y > 24.0 {
+            if hovered_scroll_up || dragged_up {
+                state.chat_auto_follow = false;
+            } else if dist_bottom <= 14.0 {
+                state.chat_auto_follow = true;
+            }
+        }
+        ui.data_mut(|d| {
+            d.insert_temp(prev_scroll_id, (cur_y, max_y));
+        });
+        if !state.chat_auto_follow && max_y > 40.0 {
+            let pill_pos = scroll_out.inner_rect.right_bottom() + egui::vec2(-18.0, -12.0);
+            egui::Area::new(ui.make_persistent_id(("chat_latest_pill", &sess.id)))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::RIGHT_BOTTOM)
+                .fixed_pos(pill_pos)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(p.bg_elev)
+                        .stroke(Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(CornerRadius::same(16))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 3],
+                            blur: 10,
+                            spread: 0,
+                            color: Color32::from_black_alpha(if p.is_light { 24 } else { 72 }),
+                        })
+                        .inner_margin(Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            if ghost_button_with_icon(
+                                ui,
+                                p,
+                                egui::RichText::new("Latest")
+                                    .small()
+                                    .strong()
+                                    .color(p.accent_hot),
+                                Icon::ArrowDown,
+                                p.accent_hot,
+                                false,
+                            )
+                            .on_hover_text("Jump to latest messages and resume auto-scroll")
+                            .clicked()
+                            {
+                                state.chat_auto_follow = true;
+                                state.chat_scroll_to_bottom_frames = 4;
+                            }
+                        });
+                });
+        }
         if mark_plan_approved {
             state.approve_active_plan_optimistically(&sess.id);
             ctx.request_repaint();
@@ -1279,6 +1541,10 @@ pub(crate) fn dispatch_chat_prompt(
     }
     state.last_turn_error = None;
     state.is_generating = true;
+    state.chat_auto_follow = true;
+    state.chat_scroll_to_bottom_frames = 3;
+    state.prompt_history_idx = None;
+    state.prompt_history_stashed.clear();
     ctx.request_repaint();
     backend.send_prompt(
         session_id.to_string(),

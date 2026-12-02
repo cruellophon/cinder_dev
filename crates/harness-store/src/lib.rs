@@ -271,6 +271,8 @@ impl CinderStore {
             pending_fallback: None,
             checkpoints: Vec::new(),
             artifacts: Vec::new(),
+            pinned: false,
+            archived: false,
             created_at: now,
             updated_at: now,
         };
@@ -315,6 +317,11 @@ impl CinderStore {
                 automations_windows_toast: false,
                 local_kv_cache_type: "q8_0".to_string(),
                 model_launch_presets: std::collections::BTreeMap::new(),
+                session_spend_warn_usd: None,
+                hard_budget_cap_usd: None,
+                session_token_budget: None,
+                outsource_free_only: false,
+                favorite_models: Vec::new(),
             },
             workspaces,
             sessions: vec![initial_session],
@@ -410,6 +417,7 @@ impl CinderStore {
 
         state.custom_models.retain(|m| {
             !m.id.contains("nonexistent-")
+                && !m.id.to_ascii_lowercase().contains(":batch")
                 && has_provider_key(&state.settings.api_keys, m.provider)
         });
 
@@ -427,6 +435,7 @@ impl CinderStore {
             }
             list.retain(|m| {
                 !m.id.contains("nonexistent-")
+                    && !m.id.to_ascii_lowercase().contains(":batch")
                     && has_provider_key(&api_keys, m.provider)
                     && (m.provider != ProviderKind::GoogleGemini
                         || (usage::is_viable_gemini_chat_model(&m.id)
@@ -608,6 +617,18 @@ impl CinderStore {
         completed_tools: &[ToolCallRecord],
     ) {
         let mut guard = self.live_activity.write().await;
+        let same_sess = guard.session_id.as_deref() == session_id;
+        let prev_prompt_tok = if same_sess { guard.live_prompt_tokens } else { 0 };
+        let prev_comp_tok = if same_sess {
+            guard.live_completion_tokens
+        } else {
+            0
+        };
+        let prev_tps = if same_sess {
+            guard.live_tokens_per_sec
+        } else {
+            0.0
+        };
         *guard = LiveActivityStatus {
             active: true,
             session_id: session_id.map(|s| s.to_string()),
@@ -622,8 +643,21 @@ impl CinderStore {
             completed_tools: completed_tools.to_vec(),
             live_tool_name: String::new(),
             live_tool_output: String::new(),
+            live_prompt_tokens: prev_prompt_tok,
+            live_completion_tokens: prev_comp_tok,
+            live_tokens_per_sec: prev_tps,
             updated_at: Utc::now(),
         };
+    }
+
+    pub async fn set_activity_tokens(&self, prompt_tokens: u64, completion_tokens: u64, tps: f32) {
+        let mut guard = self.live_activity.write().await;
+        if guard.active {
+            guard.live_prompt_tokens = prompt_tokens;
+            guard.live_completion_tokens = completion_tokens;
+            guard.live_tokens_per_sec = tps;
+            guard.updated_at = Utc::now();
+        }
     }
 
     pub async fn set_live_tool_output(&self, tool_label: &str, output_tail: &str) {
@@ -656,6 +690,34 @@ impl CinderStore {
                 }
             };
             guard.partial_content = partial_content.to_string();
+            guard.updated_at = Utc::now();
+        }
+    }
+
+    pub async fn update_activity_stream_metrics(
+        &self,
+        partial_thinking: &str,
+        partial_content: &str,
+        est_completion_tokens: u64,
+        live_tps: f32,
+    ) {
+        let mut guard = self.live_activity.write().await;
+        if guard.active {
+            guard.partial_thinking = match (
+                guard.base_thinking.trim().is_empty(),
+                partial_thinking.trim().is_empty(),
+            ) {
+                (true, _) => partial_thinking.to_string(),
+                (false, true) => guard.base_thinking.clone(),
+                (false, false) => {
+                    format!("{}\n\n{}", guard.base_thinking.trim(), partial_thinking.trim())
+                }
+            };
+            guard.partial_content = partial_content.to_string();
+            guard.live_completion_tokens = guard.live_completion_tokens.max(est_completion_tokens);
+            if live_tps > 0.0 && live_tps.is_finite() {
+                guard.live_tokens_per_sec = live_tps;
+            }
             guard.updated_at = Utc::now();
         }
     }
@@ -865,6 +927,8 @@ mod tests {
                 reachability_reason: String::new(),
                 antigravity_alias: None,
                 requires_payment: false,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
             };
             store
                 .update(|s| {
@@ -1084,6 +1148,8 @@ mod tests {
             pending_fallback: None,
             checkpoints: Vec::new(),
             artifacts: Vec::new(),
+            pinned: false,
+            archived: false,
             created_at: now,
             updated_at: now,
         }];

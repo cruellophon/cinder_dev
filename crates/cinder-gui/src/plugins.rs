@@ -243,7 +243,7 @@ pub fn render_plugins_body(
             }
             ui.add_space(8.0);
 
-            for pl in &snap.plugins_catalog {
+            for pl in snap.plugins_catalog.iter() {
                 let e = &pl.entry;
                 let show = match state.plugin_cat_filter.as_str() {
                     "all" => true,

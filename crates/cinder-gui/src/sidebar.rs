@@ -6,8 +6,8 @@ use crate::backend::{BackendHandle, FolderPickTarget};
 use crate::icons::{draw_icon, icon_button, icon_button_enabled, Icon};
 use crate::theme::{
     copy_to_clipboard, danger_button, draw_cinder_flame, draw_cinder_orb_animated,
-    draw_working_indicator, floating_pill_frame, ghost_button, input_frame, secondary_button,
-    segmented_control, toggle_switch, CinderPalette,
+    draw_working_indicator, floating_pill_frame, ghost_button, ghost_button_with_icon,
+    input_frame, secondary_button, segmented_control, toggle_switch, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use harness_net::PrivacyMode;
@@ -1082,6 +1082,10 @@ pub fn render_topbar(
                         let gpu = snap.hardware.gpus.first();
                         let vram_used = gpu.map(|g| g.vram_used_mb).unwrap_or(0);
                         let vram_tot = gpu.map(|g| g.vram_total_mb).unwrap_or(0).max(1);
+                        let util_suffix = gpu
+                            .and_then(|g| g.utilization_pct)
+                            .map(|u| format!(" · {u}% GPU"))
+                            .unwrap_or_default();
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(
@@ -1097,9 +1101,13 @@ pub fn render_topbar(
                                     backend.refresh_state(true);
                                 }
                                 ui.label(
-                                    egui::RichText::new(format!("{vram_used}/{vram_tot} MB"))
-                                        .small()
-                                        .color(p.muted),
+                                    egui::RichText::new(format!(
+                                        "{:.1}/{:.1} GB{util_suffix}",
+                                        vram_used as f32 / 1024.0,
+                                        vram_tot as f32 / 1024.0
+                                    ))
+                                    .small()
+                                    .color(p.muted),
                                 );
                             });
                         });
@@ -1136,18 +1144,33 @@ pub fn render_topbar(
                         }
 
                         ui.add_space(4.0);
-                        let mut unload_after = snap.settings.ui.unload_after_turn;
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("Auto-quench after reply")
                                     .small()
                                     .color(p.text),
                             );
+                            let mut unload_after = snap.settings.ui.unload_after_turn;
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if toggle_switch(ui, p, &mut unload_after).changed() {
                                     let mut next_ui = snap.settings.ui.clone();
                                     next_ui.unload_after_turn = unload_after;
                                     backend.save_ui_and_orch(Some(next_ui), None);
+                                }
+                                if ghost_button_with_icon(
+                                    ui,
+                                    p,
+                                    egui::RichText::new("Token Monitor")
+                                        .small()
+                                        .color(p.accent_hot),
+                                    Icon::ArrowRight,
+                                    p.accent_hot,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    state.close_transient_popovers();
+                                    state.show_token_monitor = true;
                                 }
                             });
                         });
@@ -1401,6 +1424,33 @@ pub fn render_left_sidebar(
             }
 
             let filter_q = state.session_filter.trim().to_ascii_lowercase();
+            let archived_count = snap.sessions.iter().filter(|s| s.archived).count();
+            if archived_count > 0 || state.show_archived_sessions {
+                ui.horizontal(|ui| {
+                    let pill_lbl = if state.show_archived_sessions {
+                        format!("Viewing Archived ({archived_count}) ×")
+                    } else {
+                        format!("Archived ({archived_count})")
+                    };
+                    if ghost_button(
+                        ui,
+                        p,
+                        egui::RichText::new(pill_lbl).small().color(
+                            if state.show_archived_sessions {
+                                p.accent_hot
+                            } else {
+                                p.muted
+                            },
+                        ),
+                    )
+                    .on_hover_text("Toggle archived conversations view")
+                    .clicked()
+                    {
+                        state.show_archived_sessions = !state.show_archived_sessions;
+                    }
+                });
+                ui.add_space(2.0);
+            }
             let active_ws_norm = norm_path(&snap.settings.active_workspace_path);
             let known_ws_norms: HashSet<String> = snap
                 .workspaces
@@ -1430,6 +1480,7 @@ pub fn render_left_sidebar(
                             .filter(|s| {
                                 !s.workspace_path.trim().is_empty()
                                     && norm_path(&s.workspace_path) == ws_n
+                                    && s.archived == state.show_archived_sessions
                             })
                             .filter_map(|s| {
                                 assigned.insert(s.id.clone());
@@ -1443,6 +1494,13 @@ pub fn render_left_sidebar(
                                 let sb = bm25_scores.get(&b.0.id).copied().unwrap_or(0.0);
                                 sb.partial_cmp(&sa)
                                     .unwrap_or(std::cmp::Ordering::Equal)
+                                    .then_with(|| b.0.pinned.cmp(&a.0.pinned))
+                                    .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                            });
+                        } else {
+                            ws_sessions.sort_by(|a, b| {
+                                b.0.pinned
+                                    .cmp(&a.0.pinned)
                                     .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
                             });
                         }
@@ -1588,7 +1646,9 @@ pub fn render_left_sidebar(
                         .filter(|s| {
                             let standalone_ws = s.workspace_path.trim().is_empty()
                                 || !known_ws_norms.contains(&norm_path(&s.workspace_path));
-                            standalone_ws && !assigned.contains(&s.id)
+                            standalone_ws
+                                && !assigned.contains(&s.id)
+                                && s.archived == state.show_archived_sessions
                         })
                         .filter_map(|s| {
                             match_session_search(s, "", &filter_q).map(|snip| (s, snip))
@@ -1600,6 +1660,13 @@ pub fn render_left_sidebar(
                             let sb = bm25_scores.get(&b.0.id).copied().unwrap_or(0.0);
                             sb.partial_cmp(&sa)
                                 .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| b.0.pinned.cmp(&a.0.pinned))
+                                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+                        });
+                    } else {
+                        standalone_sessions.sort_by(|a, b| {
+                            b.0.pinned
+                                .cmp(&a.0.pinned)
                                 .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
                         });
                     }
@@ -1681,98 +1748,148 @@ pub fn render_left_sidebar(
                 });
         });
 
-    // Clean pinned bottom footer (no heavy hairline separator)
+    // Clean pinned bottom footer (right-to-left outer layout guarantees zero overlap at narrow widths)
     let foot_rect = egui::Rect::from_min_size(
         egui::pos2(ui.max_rect().left(), ui.max_rect().bottom() - footer_h),
         egui::vec2(ui.max_rect().width(), footer_h),
     );
+    let unread_inbox = state
+        .snap
+        .as_ref()
+        .map(|s| s.unread_inbox_count)
+        .unwrap_or(0);
+    render_sidebar_footer(
+        ui,
+        foot_rect,
+        state,
+        p,
+        is_hybrid,
+        srv_running,
+        dl_active,
+        unread_inbox,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sidebar_footer(
+    ui: &mut egui::Ui,
+    foot_rect: egui::Rect,
+    state: &mut GuiState,
+    p: &CinderPalette,
+    is_hybrid: bool,
+    srv_running: bool,
+    dl_active: bool,
+    unread_inbox: usize,
+) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let mut settings_rect = egui::Rect::NOTHING;
+    let mut auto_rect = egui::Rect::NOTHING;
+    let mut mode_rect = egui::Rect::NOTHING;
+
     ui.scope_builder(
         egui::UiBuilder::new()
-            .max_rect(foot_rect.shrink2(egui::vec2(10.0, 0.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            .max_rect(foot_rect.shrink2(egui::vec2(8.0, 0.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
         |ui| {
-            // Vector Gear + "Settings" clickable row
-            let (s_rect, s_resp) =
-                ui.allocate_exact_size(egui::vec2(92.0, 26.0), egui::Sense::click());
-            if ui.is_rect_visible(s_rect) {
-                if s_resp.hovered() {
-                    ui.painter()
-                        .rect_filled(s_rect, CornerRadius::same(6), p.bg_hover);
-                }
-                let col = if s_resp.hovered() { p.text } else { p.muted };
-                draw_icon(
-                    ui.painter(),
-                    egui::Rect::from_center_size(
-                        egui::pos2(s_rect.left() + 13.0, s_rect.center().y),
-                        egui::vec2(14.0, 14.0),
-                    ),
-                    Icon::Gear,
-                    col,
-                );
-                ui.painter().text(
-                    egui::pos2(s_rect.left() + 26.0, s_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Settings",
-                    egui::FontId::proportional(p.base_font_size - 0.5),
-                    col,
-                );
-            }
-            if s_resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if s_resp.on_hover_text("Control Hub & Settings (Ctrl+,)").clicked() {
-                state.open_settings_hub();
-            }
-
-            let unread_inbox = state
-                .snap
-                .as_ref()
-                .map(|s| s.unread_inbox_count)
-                .unwrap_or(0);
-            let auto_tip = if unread_inbox > 0 {
-                format!("Automations & Inbox ({unread_inbox} unread)")
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let dot_col = if is_hybrid { p.amber } else { p.green };
+            let lbl = if is_hybrid { "● Hybrid" } else { "● Local" };
+            let live_suffix = if srv_running && dl_active {
+                " · Serving & Downloading"
+            } else if srv_running {
+                " · Local Server Active"
+            } else if dl_active {
+                " · Download Active"
             } else {
-                "Automations, Schedules & Inbox".into()
+                ""
             };
-            if icon_button(ui, p, Icon::Clock, unread_inbox > 0, &auto_tip).clicked() {
-                if unread_inbox > 0 {
-                    state.automations_sub_tab = crate::app_state::AutomationsSubTab::Inbox;
-                }
-                state.open_settings(SettingsTab::Automations);
-            }
-            if unread_inbox > 0 {
-                crate::theme::badge(
-                    ui,
-                    &unread_inbox.to_string(),
-                    p.accent_hot,
-                    p.bg_card,
+            let tip = if is_hybrid {
+                format!("Network Mode: Hybrid (Cloud + Local){live_suffix} — click for live VRAM & Telemetry")
+            } else {
+                format!("Network Mode: Strict Local (Offline Only){live_suffix} — click for live VRAM & Telemetry")
+            };
+            let mode_resp = ghost_button(ui, p, egui::RichText::new(lbl).small().color(dot_col))
+                .on_hover_text(tip);
+            mode_rect = mode_resp.rect;
+            if srv_running || dl_active {
+                let badge_pos = egui::pos2(mode_rect.left() + 8.5, mode_rect.center().y);
+                ui.painter().circle_stroke(
+                    badge_pos,
+                    5.2,
+                    Stroke::new(1.1_f32, dot_col.linear_multiply(0.7)),
                 );
             }
+            if mode_resp.clicked() {
+                let next = !state.show_status_popover;
+                state.close_transient_popovers();
+                state.show_status_popover = next;
+            }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dot_col = if is_hybrid { p.amber } else { p.green };
-                let lbl = match (is_hybrid, srv_running || dl_active) {
-                    (true, true) => "● Hybrid · Live",
-                    (true, false) => "● Hybrid",
-                    (false, true) => "● Local · Live",
-                    (false, false) => "● Local",
-                };
-                let tip = if is_hybrid {
-                    "Network Mode: Hybrid (Cloud + Local) — click to switch or view telemetry"
-                } else {
-                    "Network Mode: Strict Local (Offline Only) — click to switch or view telemetry"
-                };
-                if ghost_button(ui, p, egui::RichText::new(lbl).small().color(dot_col))
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    let next = !state.show_status_popover;
-                    state.close_transient_popovers();
-                    state.show_status_popover = next;
-                }
-            });
+            let left_w = ui.available_width().max(40.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 26.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (s_rect, s_resp) =
+                        ui.allocate_exact_size(egui::vec2(76.0, 26.0), egui::Sense::click());
+                    settings_rect = s_rect;
+                    if ui.is_rect_visible(s_rect) {
+                        if s_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(s_rect, CornerRadius::same(6), p.bg_hover);
+                        }
+                        let col = if s_resp.hovered() { p.text } else { p.muted };
+                        draw_icon(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::pos2(s_rect.left() + 12.0, s_rect.center().y),
+                                egui::vec2(14.0, 14.0),
+                            ),
+                            Icon::Gear,
+                            col,
+                        );
+                        ui.painter().text(
+                            egui::pos2(s_rect.left() + 24.0, s_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Settings",
+                            egui::FontId::proportional(p.base_font_size - 0.5),
+                            col,
+                        );
+                    }
+                    if s_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if s_resp.on_hover_text("Control Hub & Settings (Ctrl+,)").clicked() {
+                        state.open_settings_hub();
+                    }
+
+                    let auto_tip = if unread_inbox > 0 {
+                        format!("Automations & Inbox ({unread_inbox} unread)")
+                    } else {
+                        "Automations, Schedules & Inbox".into()
+                    };
+                    let auto_resp = icon_button(ui, p, Icon::Clock, unread_inbox > 0, &auto_tip);
+                    auto_rect = auto_resp.rect;
+                    if auto_resp.clicked() {
+                        if unread_inbox > 0 {
+                            state.automations_sub_tab = crate::app_state::AutomationsSubTab::Inbox;
+                        }
+                        state.open_settings(SettingsTab::Automations);
+                    }
+                    if unread_inbox > 0 {
+                        crate::theme::badge(
+                            ui,
+                            &unread_inbox.to_string(),
+                            p.accent_hot,
+                            p.bg_card,
+                        );
+                    }
+                },
+            );
         },
     );
+
+    (settings_rect, auto_rect, mode_rect)
 }
 
 fn render_project_row(
@@ -2067,7 +2184,12 @@ fn render_session_row(
         } else {
             p.muted
         };
-        let title_galley = egui::WidgetText::from(s.title.as_str()).into_galley(
+        let title_str = if s.pinned {
+            format!("* {}", s.title)
+        } else {
+            s.title.clone()
+        };
+        let title_galley = egui::WidgetText::from(title_str.as_str()).into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
             max_title_w,
@@ -2123,6 +2245,8 @@ fn render_session_row(
 
     let sid = s.id.clone();
     let stitle = s.title.clone();
+    let s_pinned = s.pinned;
+    let s_archived = s.archived;
     let is_cur_standalone = s.workspace_path.trim().is_empty();
     let cur_ws_norm = norm_path(&s.workspace_path);
     resp.context_menu(|ui| {
@@ -2130,6 +2254,32 @@ fn render_session_row(
             backend.select_session(sid.clone());
             state.record_session_nav(sid.clone());
             state.return_to_workspace();
+            ui.close_menu();
+        }
+        if ui
+            .button(if s_pinned {
+                "Unpin Conversation"
+            } else {
+                "Pin Conversation"
+            })
+            .clicked()
+        {
+            backend.toggle_session_pinned(sid.clone());
+            ui.close_menu();
+        }
+        if ui
+            .button(if s_archived {
+                "Unarchive Conversation"
+            } else {
+                "Archive Conversation"
+            })
+            .clicked()
+        {
+            backend.set_session_archived(sid.clone(), !s_archived);
+            ui.close_menu();
+        }
+        if ui.button("Export as Markdown (.md)").clicked() {
+            backend.export_session_markdown(sid.clone());
             ui.close_menu();
         }
         if ui.button("Rename Conversation...").clicked() {
@@ -2183,6 +2333,9 @@ mod tests {
             message_count: msgs.len(),
             updated_at: chrono::Utc::now(),
             message_texts: msgs.into_iter().map(String::from).collect(),
+            pinned: false,
+            archived: false,
+            estimated_cost_usd: 0.0,
         };
 
         let s_title = mk_summary("Fix Cargo Build", vec!["hello"]);
@@ -2211,6 +2364,9 @@ mod tests {
             message_count: 1,
             updated_at: now,
             message_texts: vec!["One passing mention of tokio." .into()],
+            pinned: false,
+            archived: false,
+            estimated_cost_usd: 0.0,
         };
         let strong = crate::backend::SessionSummary {
             id: "strong".into(),
@@ -2220,8 +2376,53 @@ mod tests {
             message_count: 2,
             updated_at: now,
             message_texts: vec!["Deep tokio runtime scheduler fix verified with tokio tests.".into()],
+            pinned: false,
+            archived: false,
+            estimated_cost_usd: 0.0,
         };
         let scores = rank_session_scores(&[weak, strong], "tokio scheduler");
         assert!(scores["strong"] > scores["weak"]);
+    }
+
+    #[test]
+    fn sidebar_footer_has_zero_overlap_at_narrow_width() {
+        let ctx = egui::Context::default();
+        let mut st = GuiState::new();
+        let ui_cfg = harness_store::UiCustomization::default();
+        let p = CinderPalette::from_ui(&ui_cfg);
+        let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING, egui::Rect::NOTHING);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(240.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let foot_rect = egui::Rect::from_min_size(
+                    egui::pos2(0.0, 160.0),
+                    egui::vec2(240.0, 36.0),
+                );
+                rects = render_sidebar_footer(ui, foot_rect, &mut st, &p, true, true, true, 3);
+            });
+        });
+
+        let (settings_rect, auto_rect, mode_rect) = rects;
+        assert!(
+            !settings_rect.intersects(mode_rect),
+            "Settings {settings_rect:?} should not overlap Mode pill {mode_rect:?}"
+        );
+        assert!(
+            !auto_rect.intersects(mode_rect),
+            "Automations clock {auto_rect:?} should not overlap Mode pill {mode_rect:?}"
+        );
+        assert!(
+            auto_rect.right() < mode_rect.left(),
+            "Expected left controls (right={}) strictly left of mode pill (left={})",
+            auto_rect.right(),
+            mode_rect.left()
+        );
     }
 }

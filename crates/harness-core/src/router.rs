@@ -54,6 +54,11 @@ fn tier_rank(model_id: &str, tier: CloudTier) -> u8 {
     }
 }
 
+/// Returns `true` when `model_id` is already a top-tier flagship cloud reasoning model.
+pub fn is_top_tier_expert_cloud_model(model_id: &str) -> bool {
+    !model_id.starts_with("local::") && tier_rank(model_id, CloudTier::Expert) == 0
+}
+
 /// Selects the strongest reachable cloud model matching `tier` while respecting quota headroom
 /// (>= 15% remaining daily quota preferred) and keeping paid-only models excluded unless
 /// explicitly listed in `fallback_chain`.
@@ -63,9 +68,26 @@ pub fn select_tier_cloud_model(
     fallback_chain: &[String],
     tier: CloudTier,
 ) -> Option<String> {
+    select_tier_cloud_model_excluding(catalog, quotas, fallback_chain, tier, None)
+}
+
+/// Variant of `select_tier_cloud_model` that skips a specific `exclude_model_id` (e.g., caller)
+/// and excludes non-chat `:batch` endpoints.
+pub fn select_tier_cloud_model_excluding(
+    catalog: &[ModelCatalogEntry],
+    quotas: &[ModelQuotaSnapshot],
+    fallback_chain: &[String],
+    tier: CloudTier,
+    exclude_model_id: Option<&str>,
+) -> Option<String> {
     let mut candidates: Vec<(&ModelCatalogEntry, f64, usize)> = catalog
         .iter()
-        .filter(|c| !c.id.starts_with("local::") && c.reachable)
+        .filter(|c| {
+            !c.id.starts_with("local::")
+                && c.reachable
+                && !c.id.to_ascii_lowercase().contains(":batch")
+                && !exclude_model_id.is_some_and(|ex| c.id.eq_ignore_ascii_case(ex))
+        })
         .filter_map(|c| {
             let chain_pos = fallback_chain
                 .iter()
@@ -267,6 +289,8 @@ mod tests {
             reachability_reason: String::new(),
             antigravity_alias: None,
             requires_payment,
+            prompt_price_per_token: None,
+            completion_price_per_token: None,
         }
     }
 
@@ -470,5 +494,75 @@ mod tests {
         .unwrap();
         assert_eq!(multimodal_pdf.target_model_id, "gemini-3-flash-preview");
         assert_eq!(multimodal_pdf.tier, CloudTier::Fast);
+    }
+
+    #[test]
+    fn select_tier_cloud_model_excluding_skips_batch_and_caller() {
+        let catalog = vec![
+            ModelCatalogEntry {
+                id: "openai/gpt-6.2-astra-pro:batch".into(),
+                display_name: "Astra Batch".into(),
+                provider: ProviderKind::OpenRouter,
+                context_window: 200_000,
+                supports_thinking: true,
+                supports_tools: true,
+                supports_vision: true,
+                tier_note: "".into(),
+                quota_limit: None,
+                reachable: true,
+                reachability_reason: "".into(),
+                antigravity_alias: None,
+                requires_payment: false,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
+            },
+            ModelCatalogEntry {
+                id: "openai/gpt-6.2-astra-pro".into(),
+                display_name: "Astra Pro".into(),
+                provider: ProviderKind::OpenRouter,
+                context_window: 200_000,
+                supports_thinking: true,
+                supports_tools: true,
+                supports_vision: true,
+                tier_note: "".into(),
+                quota_limit: None,
+                reachable: true,
+                reachability_reason: "".into(),
+                antigravity_alias: None,
+                requires_payment: false,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
+            },
+            ModelCatalogEntry {
+                id: "anthropic/claude-sonnet-4".into(),
+                display_name: "Claude Sonnet 4".into(),
+                provider: ProviderKind::OpenRouter,
+                context_window: 200_000,
+                supports_thinking: true,
+                supports_tools: true,
+                supports_vision: true,
+                tier_note: "".into(),
+                quota_limit: None,
+                reachable: true,
+                reachability_reason: "".into(),
+                antigravity_alias: None,
+                requires_payment: false,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
+            },
+        ];
+
+        assert!(is_top_tier_expert_cloud_model("openai/gpt-6.2-astra-pro"));
+        assert!(!is_top_tier_expert_cloud_model("local::gemma4:12b"));
+
+        let picked = select_tier_cloud_model_excluding(
+            &catalog,
+            &[],
+            &[],
+            CloudTier::Expert,
+            Some("openai/gpt-6.2-astra-pro"),
+        )
+        .unwrap();
+        assert_eq!(picked, "anthropic/claude-sonnet-4");
     }
 }

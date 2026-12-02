@@ -275,6 +275,8 @@ mod tests {
             pending_question: None,
             pending_fallback: None,
             checkpoints: Vec::new(),
+            pinned: false,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

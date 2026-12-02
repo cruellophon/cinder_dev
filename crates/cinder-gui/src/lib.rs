@@ -61,9 +61,32 @@ pub fn load_cinder_icon_data() -> Option<egui::IconData> {
 }
 
 pub fn run_native_cinder_with_launch(opts: CinderLaunchOptions) -> anyhow::Result<()> {
+    let persisted_ui = if opts.demo_state.is_none() {
+        let state_path = harness_store::CinderPaths::discover().state_file;
+        std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<harness_store::PersistedState>(&raw).ok())
+            .map(|ps| ps.settings.ui)
+    } else {
+        None
+    };
+    let init_w = persisted_ui
+        .as_ref()
+        .and_then(|u| u.window_width)
+        .unwrap_or(1560.0)
+        .clamp(800.0, 3840.0);
+    let init_h = persisted_ui
+        .as_ref()
+        .and_then(|u| u.window_height)
+        .unwrap_or(960.0)
+        .clamp(560.0, 2160.0);
+    let init_max = persisted_ui
+        .as_ref()
+        .is_some_and(|u| u.window_maximized);
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1560.0, 960.0])
+        .with_inner_size([init_w, init_h])
         .with_min_inner_size([960.0, 640.0])
+        .with_maximized(init_max)
         .with_title(format!(
             "Cinder v{} — Local Agentic IDE & Model Forge",
             env!("CARGO_PKG_VERSION")
@@ -220,15 +243,22 @@ fn apply_win32_window_rounding(border_color: Color32) -> bool {
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_ROUND: u32 = 2;
 
-    let dwmapi_mod = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
-    if dwmapi_mod == 0 {
-        return false;
-    }
-    let proc = unsafe { GetProcAddress(dwmapi_mod, c"DwmSetWindowAttribute".as_ptr()) };
-    if proc.is_null() {
-        return false;
-    }
-    let dwm_set = unsafe { std::mem::transmute::<*const c_void, DwmSetWindowAttributeFn>(proc) };
+    static DWM_SET_ATTR: std::sync::OnceLock<Option<DwmSetWindowAttributeFn>> =
+        std::sync::OnceLock::new();
+    let dwm_set = match *DWM_SET_ATTR.get_or_init(|| {
+        let dwmapi_mod = unsafe { LoadLibraryA(c"dwmapi.dll".as_ptr()) };
+        if dwmapi_mod == 0 {
+            return None;
+        }
+        let proc = unsafe { GetProcAddress(dwmapi_mod, c"DwmSetWindowAttribute".as_ptr()) };
+        if proc.is_null() {
+            return None;
+        }
+        Some(unsafe { std::mem::transmute::<*const c_void, DwmSetWindowAttributeFn>(proc) })
+    }) {
+        Some(f) => f,
+        None => return false,
+    };
 
     let mut ctx = SearchCtx {
         pid: unsafe { GetCurrentProcessId() },
@@ -390,6 +420,8 @@ impl CinderApp {
                     install_jobs,
                     server_status,
                     privacy_audit,
+                    live_gpus,
+                    live_vram_history,
                     was_downloading_or_installing_finished,
                 } => {
                     if let Some(ref mut snap_arc) = self.state.snap {
@@ -400,6 +432,17 @@ impl CinderApp {
                         snap.install_jobs = install_jobs;
                         snap.server_status = server_status;
                         snap.privacy_audit = privacy_audit;
+                        if let Some(hist) = live_vram_history {
+                            snap.vram_history = hist;
+                        }
+                        if let Some(gpus) = live_gpus {
+                            if let Some(first_tot) = gpus.first().map(|g| g.vram_total_mb) {
+                                if first_tot > 0 {
+                                    snap.hardware.primary_vram_mb = first_tot;
+                                }
+                            }
+                            snap.hardware.gpus = gpus;
+                        }
                     }
                     if was_downloading_or_installing_finished {
                         self.state.set_toast("Background task finished.", false);
@@ -442,6 +485,14 @@ impl CinderApp {
                         self.state.attached_media = attachments;
                     }
                 }
+                BackendEvent::SessionForked {
+                    new_session_id,
+                    title: _,
+                } => {
+                    self.state.is_generating = false;
+                    self.backend.select_session(new_session_id);
+                    self.state.return_to_workspace();
+                }
                 BackendEvent::Toast { msg, is_error } => {
                     self.state.set_toast(msg, is_error);
                 }
@@ -452,10 +503,34 @@ impl CinderApp {
                 }
                 BackendEvent::FilesPicked(paths) => {
                     let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-                    if let Some(open_dir) = self.state.attach_external_paths(&pbs) {
+                    let ws_root = self
+                        .state
+                        .snap
+                        .as_ref()
+                        .map(|s| s.settings.active_workspace_path.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from);
+                    self.backend.ingest_external_attachments(ws_root, pbs);
+                    self.state.return_to_workspace();
+                }
+                BackendEvent::AttachmentsIngested(ingested) => {
+                    if let Some(open_dir) = self.state.apply_ingested_attachments(ingested) {
                         self.backend.select_workspace(open_dir);
                     }
                     self.state.return_to_workspace();
+                }
+                BackendEvent::ClipboardTextForChat(txt) => {
+                    self.state.prompt_text.push_str(&txt);
+                }
+                BackendEvent::ClipboardTextForEditor { rel_path, text } => {
+                    if let Some(tab) = self
+                        .state
+                        .editor_tabs
+                        .iter_mut()
+                        .find(|t| t.rel_path == rel_path)
+                    {
+                        tab.content.push_str(&text);
+                    }
                 }
                 BackendEvent::FileLoaded(payload) => {
                     let rel = payload.rel_path.clone();
@@ -622,18 +697,84 @@ impl CinderApp {
                     }
                 }
             }
+            if !self.state.show_settings_modal {
+                let stage_editor_active = self.state.show_workbench
+                    && self.state.stage_tab == StageTab::Editor
+                    && self.state.workspace_focus == WorkspaceFocus::Stage;
+                if cmd && !i.modifiers.shift && i.key_pressed(egui::Key::F) {
+                    if stage_editor_active {
+                        self.state.editor_find_open = !self.state.editor_find_open;
+                    } else {
+                        let next = !self.state.show_chat_find;
+                        self.state.show_chat_find = next;
+                        if next {
+                            self.state.chat_find_focus_req = true;
+                        } else {
+                            self.state.chat_find_query.clear();
+                            self.state.chat_find_scroll_to_msg = None;
+                        }
+                    }
+                }
+                if cmd && i.modifiers.shift && i.key_pressed(egui::Key::M) {
+                    if let Some(ref snap) = self.state.snap {
+                        let is_orch = snap
+                            .active_session
+                            .as_ref()
+                            .is_some_and(|s| s.mode == harness_store::AgentMode::Orchestrator);
+                        let cur_id = if is_orch {
+                            snap.settings.orchestrator.planner_model_id.as_str()
+                        } else {
+                            snap.settings.active_model_id.as_str()
+                        };
+                        if let Some(next_id) = crate::app_state::next_favorite_model(
+                            &snap.settings.favorite_models,
+                            cur_id,
+                        ) {
+                            let disp = crate::app_state::resolve_model_display_name(snap, &next_id);
+                            if is_orch {
+                                let mut o = snap.settings.orchestrator.clone();
+                                o.planner_model_id = next_id;
+                                self.backend.save_ui_and_orch(None, Some(o));
+                            } else {
+                                self.backend.update_settings(move |s| {
+                                    s.active_model_id = next_id;
+                                });
+                            }
+                            self.state
+                                .set_toast(format!("Switched to favorite model: {disp}"), false);
+                        } else {
+                            self.state.set_toast(
+                                "Star favorite models in the Model Picker first.",
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
             if !self.state.show_settings_modal
                 && self.state.show_workbench
                 && self.state.stage_tab == StageTab::Editor
+                && cmd
+                && i.key_pressed(egui::Key::W)
             {
-                if cmd && !i.modifiers.shift && i.key_pressed(egui::Key::F) {
-                    self.state.editor_find_open = !self.state.editor_find_open;
-                }
-                if cmd && i.key_pressed(egui::Key::W) {
-                    if let Some(ap) = self.state.active_tab_path.clone() {
-                        self.state.editor_tabs.retain(|t| t.rel_path != ap);
-                        self.state.active_tab_path =
-                            self.state.editor_tabs.last().map(|t| t.rel_path.clone());
+                if let Some(ap) = self.state.active_tab_path.clone() {
+                    if let Some(pos) = self
+                        .state
+                        .editor_tabs
+                        .iter()
+                        .position(|t| t.rel_path == ap)
+                    {
+                        if self.state.editor_tabs[pos].is_dirty() {
+                            self.state.prompt_modal =
+                                crate::app_state::PromptModal::ConfirmCloseDirtyTab {
+                                    tab_idx: pos,
+                                    rel_path: ap,
+                                };
+                        } else {
+                            self.state.editor_tabs.remove(pos);
+                            self.state.active_tab_path =
+                                self.state.editor_tabs.last().map(|t| t.rel_path.clone());
+                        }
                     }
                 }
             }
@@ -645,6 +786,10 @@ impl CinderApp {
                     self.state.onboarding_dismissed_session = true;
                 } else if self.state.show_cmd_palette {
                     self.state.show_cmd_palette = false;
+                } else if self.state.show_chat_find {
+                    self.state.show_chat_find = false;
+                    self.state.chat_find_query.clear();
+                    self.state.chat_find_scroll_to_msg = None;
                 } else if !matches!(self.state.prompt_modal, crate::app_state::PromptModal::None) {
                     self.state.prompt_modal = crate::app_state::PromptModal::None;
                 } else if self.state.show_settings_modal
@@ -732,7 +877,14 @@ impl CinderApp {
             if win32_ctrl_v {
                 self.state.ctrl_v_latch = true;
             }
-            self.state.attach_clipboard_image();
+            let ws_root = self
+                .state
+                .snap
+                .as_ref()
+                .map(|s| s.settings.active_workspace_path.trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
+            self.backend.ingest_clipboard_for_chat(ws_root, false, false);
         }
 
         // Native OS Drag & Drop onto window (paths AND raw dropped bytes)
@@ -748,14 +900,19 @@ impl CinderApp {
                     } else {
                         df.name.clone()
                     };
-                    self.state.attach_dropped_bytes(fname, &bytes);
+                    self.backend.ingest_dropped_bytes(fname, bytes.to_vec());
                     any_attached = true;
                 }
             }
             if !paths.is_empty() {
-                if let Some(open_dir) = self.state.attach_external_paths(&paths) {
-                    self.backend.select_workspace(open_dir);
-                }
+                let ws_root = self
+                    .state
+                    .snap
+                    .as_ref()
+                    .map(|s| s.settings.active_workspace_path.trim())
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from);
+                self.backend.ingest_external_attachments(ws_root, paths);
                 any_attached = true;
             }
             if any_attached {
@@ -777,6 +934,31 @@ impl eframe::App for CinderApp {
             self.backend.save_text_as(suggested_name, code_body);
         }
 
+        if self._demo_guard.is_none() && !self.state.layout_prefs_hydrated {
+            if let Some(ref snap) = self.state.snap {
+                let u = &snap.settings.ui;
+                if let Some(sw) = u.sidebar_width {
+                    self.state.sidebar_width = sw.clamp(216.0, 360.0);
+                }
+                if let Some(st) = u.stage_width {
+                    self.state.stage_width = st.clamp(340.0, 1200.0);
+                }
+                if let Some(th) = u.terminal_height {
+                    self.state.terminal_height = th.clamp(110.0, 520.0);
+                }
+                self.state.editor_line_numbers = u.editor_line_numbers;
+                self.state.editor_word_wrap = u.editor_word_wrap;
+                self.state.last_saved_layout_sig = (
+                    self.state.sidebar_width,
+                    self.state.stage_width,
+                    self.state.terminal_height,
+                    self.state.editor_line_numbers,
+                    self.state.editor_word_wrap,
+                );
+                self.state.layout_prefs_hydrated = true;
+            }
+        }
+
         let mut ui_cfg = self
             .state
             .snap
@@ -787,8 +969,14 @@ impl eframe::App for CinderApp {
             ui_cfg.theme = t.clone();
         }
         let theme_key = format!(
-            "{}|{}|{}",
-            ui_cfg.theme, ui_cfg.accent_color, ui_cfg.font_scale
+            "{}|{}|{}|{}|{}|{}|{}",
+            ui_cfg.theme,
+            ui_cfg.accent_color,
+            ui_cfg.font_scale,
+            ui_cfg.code_font_scale,
+            ui_cfg.ui_density,
+            ui_cfg.ambient_glow,
+            ui_cfg.corner_style
         );
         let p = CinderPalette::from_ui(&ui_cfg);
         if theme_key != self.last_applied_theme_key {
@@ -807,7 +995,9 @@ impl eframe::App for CinderApp {
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
         let screen_rect = ctx.screen_rect();
         bg_painter.rect_filled(screen_rect, CornerRadius::ZERO, p.bg);
-        paint_spatial_ambient_glow(&bg_painter, screen_rect, &p);
+        if screen_rect.width() > 1.0 && screen_rect.height() > 1.0 {
+            paint_spatial_ambient_glow(&bg_painter, screen_rect, &p);
+        }
 
         // Spatial Floating Top Pill Strip (transparent over seamless canvas)
         egui::TopBottomPanel::top("cinder_topbar")
@@ -864,6 +1054,7 @@ impl eframe::App for CinderApp {
                             sidebar::render_left_sidebar(ui, &mut self.state, &self.backend, &p);
                         });
                     });
+                self.state.sidebar_width = sb_resp.response.rect.width().clamp(216.0, 360.0);
                 sidebar_rect_opt = Some(sb_resp.response.rect);
             }
 
@@ -874,9 +1065,7 @@ impl eframe::App for CinderApp {
                         let max_wb_w = (ctx.screen_rect().width() * 0.58).max(460.0);
                         let wb_resp = egui::SidePanel::right("cinder_workbench_stage")
                             .resizable(true)
-                            .default_width(
-                                (ctx.screen_rect().width() * 0.37).clamp(360.0, max_wb_w),
-                            )
+                            .default_width(self.state.stage_width.clamp(340.0, max_wb_w))
                             .width_range(340.0..=max_wb_w)
                             .show_separator_line(false)
                             .frame(
@@ -896,6 +1085,7 @@ impl eframe::App for CinderApp {
                                     render_coding_stage(ctx, ui, &mut self.state, &self.backend, &p);
                                 });
                             });
+                        self.state.stage_width = wb_resp.response.rect.width().clamp(340.0, max_wb_w);
                         workbench_rect_opt = Some(wb_resp.response.rect);
                     }
 
@@ -1014,7 +1204,8 @@ impl eframe::App for CinderApp {
                                 let abs = drag_rel
                                     .split('/')
                                     .fold(PathBuf::from(&ws_root), |acc, seg| acc.join(seg));
-                                self.state.attach_external_paths(&[abs]);
+                                self.backend
+                                    .ingest_external_attachments(Some(PathBuf::from(&ws_root)), vec![abs]);
                             } else if !self.state.attached_files.iter().any(|f| f == &drag_rel) {
                                 self.state.attached_files.push(drag_rel.clone());
                                 self.state.set_toast(format!("Attached {drag_rel} to chat."), false);
@@ -1032,6 +1223,66 @@ impl eframe::App for CinderApp {
 
         if let Some(target) = markdown::take_clicked_wikilink(ctx) {
             self.state.navigate_to_wikilink(&self.backend, &target);
+        }
+
+        if let Some((suggested, code_body)) = markdown::take_open_code_in_stage(ctx) {
+            let rel_path = format!("scratch/{suggested}");
+            let tab = EditorTab {
+                rel_path: rel_path.clone(),
+                abs_path: PathBuf::new(),
+                kind: "text".into(),
+                content: code_body.clone(),
+                saved_content: code_body.clone(),
+                md_mode: crate::app_state::MarkdownViewMode::Source,
+                size_bytes: code_body.len() as u64,
+                bytes: Vec::new(),
+            };
+            if let Some(pos) = self
+                .state
+                .editor_tabs
+                .iter()
+                .position(|t| t.rel_path == rel_path)
+            {
+                self.state.editor_tabs[pos] = tab;
+            } else {
+                self.state.editor_tabs.push(tab);
+            }
+            self.state.active_tab_path = Some(rel_path);
+            self.state.open_stage_tab(StageTab::Editor);
+        }
+
+        if let Some(action) = markdown::take_clicked_file_action(ctx) {
+            match action {
+                markdown::ClickedFileAction::Open { path, line } => {
+                    self.state.pending_editor_jump_line = line.map(|l| (path.clone(), l));
+                    if self.state.editor_tabs.iter().any(|t| t.rel_path == path) {
+                        self.state.active_tab_path = Some(path);
+                        self.state.open_stage_tab(StageTab::Editor);
+                    } else {
+                        self.backend.load_workspace_file(path);
+                    }
+                }
+                markdown::ClickedFileAction::Reveal { path } => {
+                    let ws_root = self
+                        .state
+                        .snap
+                        .as_ref()
+                        .map(|s| s.settings.active_workspace_path.clone())
+                        .unwrap_or_default();
+                    if ws_root.trim().is_empty() {
+                        self.state.set_toast("Open a workspace folder first.", true);
+                    } else {
+                        match harness_tools::resolve_workspace_path(std::path::Path::new(&ws_root), &path) {
+                            Ok(abs) => self.backend.reveal_entry(abs),
+                            Err(e) => self.state.set_toast(format!("Reveal failed: {e}"), true),
+                        }
+                    }
+                }
+                markdown::ClickedFileAction::CopyPath { path } => {
+                    crate::theme::copy_to_clipboard(ctx, &path);
+                    self.state.set_toast(format!("Copied path: {path}"), false);
+                }
+            }
         }
 
         // Native OS Drag-and-Drop Overlay when hovering files over window
@@ -1068,6 +1319,73 @@ impl eframe::App for CinderApp {
                             });
                         });
                 });
+        }
+
+        if self._demo_guard.is_none() && self.state.layout_prefs_hydrated {
+            let (raw_w, raw_h, win_min, win_max, close_req) = ctx.input(|i| {
+                let vp = i.viewport();
+                let r = vp.inner_rect.unwrap_or_else(|| ctx.screen_rect());
+                (
+                    r.width(),
+                    r.height(),
+                    vp.minimized.unwrap_or(false),
+                    vp.maximized.unwrap_or(false),
+                    vp.close_requested(),
+                )
+            });
+            let valid_win_geom = !win_min && raw_w >= 200.0 && raw_h >= 200.0;
+            let win_w = raw_w.clamp(800.0, 3840.0);
+            let win_h = raw_h.clamp(560.0, 2160.0);
+            let cur_layout_sig = (
+                self.state.sidebar_width,
+                self.state.stage_width,
+                self.state.terminal_height,
+                self.state.editor_line_numbers,
+                self.state.editor_word_wrap,
+            );
+            let layout_changed = (cur_layout_sig.0 - self.state.last_saved_layout_sig.0).abs() > 1.5
+                || (cur_layout_sig.1 - self.state.last_saved_layout_sig.1).abs() > 1.5
+                || (cur_layout_sig.2 - self.state.last_saved_layout_sig.2).abs() > 1.5
+                || cur_layout_sig.3 != self.state.last_saved_layout_sig.3
+                || cur_layout_sig.4 != self.state.last_saved_layout_sig.4;
+
+            let win_sig_id = egui::Id::new("cinder_last_saved_win_geom");
+            let prev_win = ctx.data(|d| d.get_temp::<(f32, f32, bool)>(win_sig_id));
+            let win_changed = valid_win_geom
+                && prev_win.is_some_and(|(pw, ph, pm)| {
+                    pm != win_max
+                        || (!win_max && ((pw - win_w).abs() > 2.0 || (ph - win_h).abs() > 2.0))
+                });
+            if valid_win_geom && prev_win.is_none() {
+                ctx.data_mut(|d| d.insert_temp(win_sig_id, (win_w, win_h, win_max)));
+            }
+
+            if (layout_changed || win_changed) && self.state.layout_save_dirty_since.is_none() {
+                self.state.layout_save_dirty_since = Some(std::time::Instant::now());
+            }
+
+            let due = self
+                .state
+                .layout_save_dirty_since
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(600));
+            if due || (close_req && (layout_changed || win_changed || self.state.layout_save_dirty_since.is_some())) {
+                self.backend
+                    .save_ui_layout_prefs(crate::backend::UiLayoutPrefsPatch {
+                        window_width: (valid_win_geom && !win_max).then_some(win_w),
+                        window_height: (valid_win_geom && !win_max).then_some(win_h),
+                        window_maximized: valid_win_geom.then_some(win_max),
+                        sidebar_width: Some(self.state.sidebar_width),
+                        stage_width: Some(self.state.stage_width),
+                        terminal_height: Some(self.state.terminal_height),
+                        editor_line_numbers: Some(self.state.editor_line_numbers),
+                        editor_word_wrap: Some(self.state.editor_word_wrap),
+                    });
+                self.state.last_saved_layout_sig = cur_layout_sig;
+                self.state.layout_save_dirty_since = None;
+                if valid_win_geom {
+                    ctx.data_mut(|d| d.insert_temp(win_sig_id, (win_w, win_h, win_max)));
+                }
+            }
         }
 
         handle_frameless_resize_edges(ctx, &p);

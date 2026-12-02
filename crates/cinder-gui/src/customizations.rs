@@ -5,7 +5,8 @@ use crate::backend::{BackendHandle, FolderPickTarget};
 use crate::icons::Icon;
 use crate::theme::{
     badge, danger_button, empty_state_block, ghost_button, input_frame, primary_button,
-    secondary_button, segmented_control, setting_group, toggle_switch, CinderPalette,
+    secondary_button, secondary_button_with_icon, segmented_control, setting_group, toggle_switch,
+    CinderPalette,
 };
 use harness_store::{AgentMode, SkillDefinition};
 use std::path::PathBuf;
@@ -462,7 +463,15 @@ pub(crate) fn render_mcp_tab(
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if secondary_button(ui, p, "Configure Local OpenAI API exposure →").clicked() {
+            if secondary_button_with_icon(
+                ui,
+                p,
+                "Configure Local OpenAI API exposure",
+                Icon::ArrowRight,
+                true,
+            )
+            .clicked()
+            {
                 state.open_models_settings(ModelsSubTab::Vault);
             }
         });

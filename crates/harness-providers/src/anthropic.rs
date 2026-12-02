@@ -8,7 +8,7 @@ use harness_store::CinderStore;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
 
 pub(crate) fn build_anthropic_messages(messages_in: &[ProviderMessage]) -> Vec<Value> {
@@ -354,11 +354,14 @@ pub(crate) async fn complete_anthropic(
         .header("anthropic-version", "2023-06-01")
         .json(&body);
 
-    let resp = tokio::time::timeout(Duration::from_secs(45), http_req.send())
+    let (first_byte_timeout, chunk_stall_timeout) =
+        crate::adaptive_timeouts_for_request(&req.model_id, false);
+    let resp = tokio::time::timeout(first_byte_timeout, http_req.send())
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "Anthropic API request timed out after 45s for model '{}'",
+                "Anthropic API request timed out after {}s for model '{}'",
+                first_byte_timeout.as_secs(),
                 req.model_id
             )
         })??;
@@ -374,7 +377,8 @@ pub(crate) async fn complete_anthropic(
     if let Some(non_sse_val) = drive_sse_stream(
         resp,
         store,
-        Duration::from_secs(45),
+        first_byte_timeout,
+        chunk_stall_timeout,
         "Anthropic API stream",
         &req.model_id,
         |val, out_th, out_txt| {

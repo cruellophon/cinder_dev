@@ -1,30 +1,26 @@
+mod math;
+mod highlight;
+
+pub use highlight::{highlight_code_job, infer_code_snippet_filename, render_diff};
+pub(crate) use highlight::highlight_code_job_cached;
+pub use math::{normalize_inline_latex, render_math_unicode};
+
 use crate::theme::{
     copy_to_clipboard, ghost_button, is_copied_recently, mark_copied_feedback, CinderPalette,
 };
 use egui::{Color32, CornerRadius, FontFamily, Frame, Margin, Stroke};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[derive(Clone)]
-struct CachedCodeEntry {
-    code: String,
-    lang: String,
-    wrap_i32: i32,
-    is_light: bool,
-    font_bits: u32,
-    accent: [u8; 4],
-    job: Arc<egui::text::LayoutJob>,
-}
 
-type MdAstCacheMap = HashMap<u64, (String, Arc<Vec<MdBlock>>)>;
+type MdAstCacheMap = HashMap<u64, (String, Arc<Vec<MdBlock>>, u64)>;
 
 thread_local! {
+    static MD_CACHE_SEQ: Cell<u64> = const { Cell::new(0) };
     static MD_AST_CACHE: RefCell<MdAstCacheMap> =
         RefCell::new(HashMap::with_capacity(128));
-    static CODE_JOB_CACHE: RefCell<HashMap<u64, CachedCodeEntry>> =
-        RefCell::new(HashMap::with_capacity(64));
 }
 
 pub(crate) fn parse_markdown_blocks_cached(text: &str) -> Arc<Vec<MdBlock>> {
@@ -32,81 +28,34 @@ pub(crate) fn parse_markdown_blocks_cached(text: &str) -> Arc<Vec<MdBlock>> {
     text.hash(&mut hasher);
     let key = hasher.finish();
 
+    let seq = MD_CACHE_SEQ.with(|c| {
+        let next = c.get().wrapping_add(1);
+        c.set(next);
+        next
+    });
+
     MD_AST_CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
-        if let Some((raw, blocks)) = map.get(&key) {
+        if let Some((raw, blocks, last_used)) = map.get_mut(&key) {
             if raw == text {
+                *last_used = seq;
                 return Arc::clone(blocks);
             }
         }
         if map.len() >= 512 {
-            map.clear();
+            let mut order: Vec<(u64, u64)> = map.iter().map(|(&k, e)| (k, e.2)).collect();
+            order.sort_by_key(|&(_, s)| s);
+            let remove_n = order.len() / 2;
+            for (k, _) in order.into_iter().take(remove_n) {
+                map.remove(&k);
+            }
         }
         let parsed = Arc::new(parse_markdown_blocks(text));
-        map.insert(key, (text.to_string(), Arc::clone(&parsed)));
+        map.insert(key, (text.to_string(), Arc::clone(&parsed), seq));
         parsed
     })
 }
 
-pub(crate) fn highlight_code_job_cached(
-    code: &str,
-    lang: &str,
-    p: &CinderPalette,
-    wrap_width: f32,
-) -> Arc<egui::text::LayoutJob> {
-    let wrap_i32 = if wrap_width.is_finite() {
-        wrap_width.round() as i32
-    } else {
-        -1
-    };
-    let font_bits = p.base_font_size.to_bits();
-    let accent = p.accent.to_array();
-
-    let mut hasher = DefaultHasher::new();
-    code.hash(&mut hasher);
-    lang.hash(&mut hasher);
-    wrap_i32.hash(&mut hasher);
-    p.is_light.hash(&mut hasher);
-    font_bits.hash(&mut hasher);
-    accent.hash(&mut hasher);
-    let key = hasher.finish();
-
-    CODE_JOB_CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(entry) = map.get(&key) {
-            if entry.wrap_i32 == wrap_i32
-                && entry.is_light == p.is_light
-                && entry.font_bits == font_bits
-                && entry.accent == accent
-                && entry.lang == lang
-                && entry.code == code
-            {
-                return Arc::clone(&entry.job);
-            }
-        }
-        if map.len() >= 256 {
-            map.clear();
-        }
-        let mut job = highlight_code_job(code, lang, p);
-        if wrap_width.is_finite() {
-            job.wrap.max_width = wrap_width;
-        }
-        let arc_job = Arc::new(job);
-        map.insert(
-            key,
-            CachedCodeEntry {
-                code: code.to_string(),
-                lang: lang.to_string(),
-                wrap_i32,
-                is_light: p.is_light,
-                font_bits,
-                accent,
-                job: Arc::clone(&arc_job),
-            },
-        );
-        arc_job
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdBlock {
@@ -127,502 +76,7 @@ pub fn clean_inline_markdown_heading(raw: &str) -> String {
     raw.replace("**", "").replace("__", "").trim().to_string()
 }
 
-pub fn normalize_inline_latex(input: &str) -> String {
-    let mut s = input.to_string();
-    for (pat, rep) in [
-        ("$\\rightarrow$", "→"),
-        ("\\rightarrow", "→"),
-        ("$\\leftarrow$", "←"),
-        ("\\leftarrow", "←"),
-        ("$\\Rightarrow$", "⇒"),
-        ("\\Rightarrow", "⇒"),
-        ("$\\leftrightarrow$", "↔"),
-        ("\\leftrightarrow", "↔"),
-        ("$\\leq$", "≤"),
-        ("\\leq", "≤"),
-        ("$\\le$", "≤"),
-        ("\\le", "≤"),
-        ("$\\geq$", "≥"),
-        ("\\geq", "≥"),
-        ("$\\ge$", "≥"),
-        ("\\ge", "≥"),
-        ("$\\neq$", "≠"),
-        ("\\neq", "≠"),
-        ("$\\times$", "×"),
-        ("\\times", "×"),
-        ("$\\approx$", "≈"),
-        ("\\approx", "≈"),
-        ("$\\pm$", "±"),
-        ("\\pm", "±"),
-    ] {
-        if s.contains(pat) {
-            s = s.replace(pat, rep);
-        }
-    }
-    s
-}
 
-fn skip_math_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn read_math_braced_group(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let brace_pos = skip_math_ws(bytes, start);
-    if bytes.get(brace_pos) != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut i = brace_pos;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'{' {
-            depth += 1;
-        } else if bytes[i] == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                return Some((s[brace_pos + 1..i].to_string(), i + 1));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn read_math_atom(s: &str, start: usize) -> Option<(String, usize)> {
-    if let Some(group) = read_math_braced_group(s, start) {
-        return Some(group);
-    }
-    let pos = skip_math_ws(s.as_bytes(), start);
-    let ch = s.get(pos..)?.chars().next()?;
-    if ch == '\\' {
-        let mut end = pos + 1;
-        let bytes = s.as_bytes();
-        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
-            end += 1;
-        }
-        if end == pos + 1 && end < bytes.len() {
-            end += s[end..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        }
-        return Some((s[pos..end].to_string(), end));
-    }
-    Some((ch.to_string(), pos + ch.len_utf8()))
-}
-
-fn wrap_compound_frac_part(part: &str) -> String {
-    let t = part.trim();
-    if t.is_empty() {
-        return String::new();
-    }
-    let already_grouped = t.starts_with('(') && t.ends_with(')');
-    if !already_grouped && (t.contains(' ') || t.contains('+') || t.contains('-') || t.contains('/'))
-    {
-        format!("({t})")
-    } else {
-        t.to_string()
-    }
-}
-
-fn to_unicode_superscript_char(c: char) -> Option<char> {
-    match c {
-        '0' => Some('⁰'),
-        '1' => Some('¹'),
-        '2' => Some('²'),
-        '3' => Some('³'),
-        '4' => Some('⁴'),
-        '5' => Some('⁵'),
-        '6' => Some('⁶'),
-        '7' => Some('⁷'),
-        '8' => Some('⁸'),
-        '9' => Some('⁹'),
-        '+' => Some('⁺'),
-        '-' => Some('⁻'),
-        '=' => Some('⁼'),
-        '(' => Some('⁽'),
-        ')' => Some('⁾'),
-        'n' => Some('ⁿ'),
-        'i' => Some('ⁱ'),
-        _ => None,
-    }
-}
-
-fn to_unicode_subscript_char(c: char) -> Option<char> {
-    match c {
-        '0' => Some('₀'),
-        '1' => Some('₁'),
-        '2' => Some('₂'),
-        '3' => Some('₃'),
-        '4' => Some('₄'),
-        '5' => Some('₅'),
-        '6' => Some('₆'),
-        '7' => Some('₇'),
-        '8' => Some('₈'),
-        '9' => Some('₉'),
-        '+' => Some('₊'),
-        '-' => Some('₋'),
-        '=' => Some('₌'),
-        '(' => Some('₍'),
-        ')' => Some('₎'),
-        'a' => Some('ₐ'),
-        'e' => Some('ₑ'),
-        'h' => Some('ₕ'),
-        'i' => Some('ᵢ'),
-        'j' => Some('ⱼ'),
-        'k' => Some('ₖ'),
-        'l' => Some('ₗ'),
-        'm' => Some('ₘ'),
-        'n' => Some('ₙ'),
-        'o' => Some('ₒ'),
-        'p' => Some('ₚ'),
-        'r' => Some('ᵣ'),
-        's' => Some('ₛ'),
-        't' => Some('ₜ'),
-        'u' => Some('ᵤ'),
-        'v' => Some('ᵥ'),
-        'x' => Some('ₓ'),
-        _ => None,
-    }
-}
-
-fn math_command_symbol(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        // Logic, sets & quantifiers
-        "forall" => Some("∀"),
-        "exists" => Some("∃"),
-        "nexists" => Some("∄"),
-        "in" => Some("∈"),
-        "notin" => Some("∉"),
-        "ni" => Some("∋"),
-        "subseteq" => Some("⊆"),
-        "subset" => Some("⊂"),
-        "supseteq" => Some("⊇"),
-        "supset" => Some("⊃"),
-        "cup" => Some("∪"),
-        "cap" => Some("∩"),
-        "setminus" => Some("∖"),
-        "emptyset" | "varnothing" => Some("∅"),
-        "land" | "wedge" => Some("∧"),
-        "lor" | "vee" => Some("∨"),
-        "lnot" | "neg" => Some("¬"),
-        "vdash" => Some("⊢"),
-        "models" => Some("⊨"),
-        "top" => Some("⊤"),
-        "bot" => Some("⊥"),
-        // Big operators & calculus
-        "sum" => Some("∑"),
-        "prod" => Some("∏"),
-        "coprod" => Some("∐"),
-        "int" => Some("∫"),
-        "oint" => Some("∮"),
-        "infty" => Some("∞"),
-        "partial" => Some("∂"),
-        "nabla" => Some("∇"),
-        // Binary operators & relations
-        "cdot" => Some("·"),
-        "times" => Some("×"),
-        "div" => Some("÷"),
-        "pm" => Some("±"),
-        "mp" => Some("∓"),
-        "circ" => Some("∘"),
-        "bullet" => Some("•"),
-        "oplus" => Some("⊕"),
-        "otimes" => Some("⊗"),
-        "leq" | "le" => Some("≤"),
-        "geq" | "ge" => Some("≥"),
-        "neq" | "ne" => Some("≠"),
-        "approx" => Some("≈"),
-        "equiv" => Some("≡"),
-        "sim" => Some("∼"),
-        "simeq" => Some("≃"),
-        "cong" => Some("≅"),
-        "propto" => Some("∝"),
-        // Arrows
-        "Rightarrow" | "implies" => Some("⇒"),
-        "Leftarrow" => Some("⇐"),
-        "Leftrightarrow" | "iff" => Some("⇔"),
-        "leftrightarrow" => Some("↔"),
-        "rightarrow" | "to" => Some("→"),
-        "leftarrow" | "gets" => Some("←"),
-        "mapsto" => Some("↦"),
-        // Delimiters, ellipses & spacing
-        "cdots" | "ldots" | "dots" => Some("…"),
-        "vdots" => Some("⋮"),
-        "ddots" => Some("⋱"),
-        "langle" => Some("⟨"),
-        "rangle" => Some("⟩"),
-        "lfloor" => Some("⌊"),
-        "rfloor" => Some("⌋"),
-        "lceil" => Some("⌈"),
-        "rceil" => Some("⌉"),
-        "quad" | "qquad" => Some(" "),
-        "left" | "right" => Some(""),
-        // Greek letters
-        "alpha" => Some("α"),
-        "beta" => Some("β"),
-        "gamma" => Some("γ"),
-        "delta" => Some("δ"),
-        "varepsilon" | "epsilon" => Some("ε"),
-        "zeta" => Some("ζ"),
-        "eta" => Some("η"),
-        "theta" => Some("θ"),
-        "vartheta" => Some("ϑ"),
-        "iota" => Some("ι"),
-        "kappa" => Some("κ"),
-        "lambda" => Some("λ"),
-        "mu" => Some("μ"),
-        "nu" => Some("ν"),
-        "xi" => Some("ξ"),
-        "pi" => Some("π"),
-        "rho" => Some("ρ"),
-        "sigma" => Some("σ"),
-        "tau" => Some("τ"),
-        "upsilon" => Some("υ"),
-        "varphi" | "phi" => Some("φ"),
-        "chi" => Some("χ"),
-        "psi" => Some("ψ"),
-        "omega" => Some("ω"),
-        "Gamma" => Some("Γ"),
-        "Delta" => Some("Δ"),
-        "Theta" => Some("Θ"),
-        "Lambda" => Some("Λ"),
-        "Xi" => Some("Ξ"),
-        "Pi" => Some("Π"),
-        "Sigma" => Some("Σ"),
-        "Upsilon" => Some("Υ"),
-        "Phi" => Some("Φ"),
-        "Psi" => Some("Ψ"),
-        "Omega" => Some("Ω"),
-        _ => None,
-    }
-}
-
-fn map_mathbb_text(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    for ch in inner.chars() {
-        out.push(match ch {
-            'R' => 'ℝ',
-            'N' => 'ℕ',
-            'Z' => 'ℤ',
-            'Q' => 'ℚ',
-            'C' => 'ℂ',
-            'P' => 'ℙ',
-            'F' => '𝔽',
-            other => other,
-        });
-    }
-    out
-}
-
-/// Converts LaTeX expressions (commands, fractions, roots, superscripts/subscripts)
-/// into readable Unicode typography for inline pills and math cards.
-pub fn render_math_unicode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let rest = &raw[i..];
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-
-        if ch == '\\' {
-            if i + 1 >= bytes.len() {
-                break;
-            }
-            let next_b = bytes[i + 1];
-            match next_b {
-                b'\\' => {
-                    out.push('\n');
-                    i += 2;
-                    continue;
-                }
-                b',' | b';' | b':' | b' ' => {
-                    out.push(' ');
-                    i += 2;
-                    continue;
-                }
-                b'!' => {
-                    i += 2;
-                    continue;
-                }
-                b'{' | b'}' | b'%' | b'$' | b'&' | b'_' | b'#' => {
-                    out.push(next_b as char);
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-
-            let mut cmd_end = i + 1;
-            while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
-                cmd_end += 1;
-            }
-            if cmd_end == i + 1 {
-                let nc = raw[i + 1..].chars().next().unwrap_or(' ');
-                out.push(nc);
-                i += 1 + nc.len_utf8();
-                continue;
-            }
-
-            let cmd = &raw[i + 1..cmd_end];
-            let next_idx = cmd_end;
-            match cmd {
-                "frac" | "dfrac" | "tfrac" => {
-                    if let Some((num, after_num)) = read_math_atom(raw, cmd_end) {
-                        if let Some((den, after_den)) = read_math_atom(raw, after_num) {
-                            let n_conv = wrap_compound_frac_part(&render_math_unicode(&num));
-                            let d_conv = wrap_compound_frac_part(&render_math_unicode(&den));
-                            out.push_str(&format!("{n_conv}/{d_conv}"));
-                            i = after_den;
-                            continue;
-                        }
-                    }
-                }
-                "sqrt" => {
-                    let mut root_prefix = None;
-                    let after_ws = skip_math_ws(bytes, cmd_end);
-                    let mut arg_start = cmd_end;
-                    if bytes.get(after_ws) == Some(&b'[') {
-                        if let Some(close_rel) = raw[after_ws + 1..].find(']') {
-                            root_prefix =
-                                Some(render_math_unicode(&raw[after_ws + 1..after_ws + 1 + close_rel]));
-                            arg_start = after_ws + 1 + close_rel + 1;
-                        }
-                    }
-                    if let Some((inner, after_inner)) = read_math_atom(raw, arg_start) {
-                        let inner_conv = render_math_unicode(&inner);
-                        if let Some(deg) = root_prefix {
-                            let sup_deg: String = deg
-                                .chars()
-                                .filter_map(to_unicode_superscript_char)
-                                .collect();
-                            if !sup_deg.is_empty() && sup_deg.chars().count() == deg.chars().count() {
-                                out.push_str(&sup_deg);
-                            }
-                        }
-                        if inner_conv.chars().count() <= 1 {
-                            out.push_str(&format!("√{inner_conv}"));
-                        } else {
-                            out.push_str(&format!("√({inner_conv})"));
-                        }
-                        i = after_inner;
-                        continue;
-                    }
-                }
-                "mathbb" => {
-                    if let Some((inner, after_inner)) = read_math_atom(raw, cmd_end) {
-                        out.push_str(&map_mathbb_text(&inner));
-                        i = after_inner;
-                        continue;
-                    }
-                }
-                "text" | "textrm" | "operatorname" => {
-                    if let Some((inner, after_inner)) = read_math_braced_group(raw, cmd_end) {
-                        out.push_str(&inner);
-                        i = after_inner;
-                        continue;
-                    }
-                }
-                "mathrm" | "mathbf" | "mathit" | "mathcal" | "mathsf" => {
-                    if let Some((inner, after_inner)) = read_math_braced_group(raw, cmd_end) {
-                        out.push_str(&render_math_unicode(&inner));
-                        i = after_inner;
-                        continue;
-                    }
-                }
-                "begin" | "end" => {
-                    if let Some((_, after_inner)) = read_math_braced_group(raw, cmd_end) {
-                        i = after_inner;
-                        continue;
-                    }
-                }
-                _ => {
-                    if let Some(sym) = math_command_symbol(cmd) {
-                        out.push_str(sym);
-                        // Consume single space right after delimiter/control word when followed by alphanum?
-                        // Preserving spaces avoids fusing adjacent identifiers like `\forall x`.
-                        i = cmd_end;
-                        continue;
-                    }
-                }
-            }
-            // Fallback for unknown commands like \sin, \log, \det
-            out.push_str(cmd);
-            i = next_idx;
-            continue;
-        }
-
-        if ch == '^' || ch == '_' {
-            let is_sup = ch == '^';
-            if let Some((raw_script, after_script)) = read_math_atom(raw, i + 1) {
-                let converted = render_math_unicode(&raw_script);
-                let trimmed = converted.trim();
-                let mapped: String = if is_sup {
-                    trimmed
-                        .chars()
-                        .filter_map(to_unicode_superscript_char)
-                        .collect()
-                } else {
-                    trimmed
-                        .chars()
-                        .filter_map(to_unicode_subscript_char)
-                        .collect()
-                };
-                if !trimmed.is_empty() && mapped.chars().count() == trimmed.chars().count() {
-                    out.push_str(&mapped);
-                } else if trimmed.chars().count() <= 1 {
-                    out.push(ch);
-                    out.push_str(trimmed);
-                } else {
-                    out.push(ch);
-                    out.push('(');
-                    out.push_str(trimmed);
-                    out.push(')');
-                }
-                i = after_script;
-                continue;
-            }
-        }
-
-        if ch == '&' {
-            out.push(' ');
-            i += 1;
-            continue;
-        }
-
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out.lines()
-        .map(|line| {
-            let mut collapsed = String::with_capacity(line.len());
-            let mut prev_space = false;
-            for c in line.trim().chars() {
-                if c == ' ' {
-                    if !prev_space {
-                        collapsed.push(' ');
-                    }
-                    prev_space = true;
-                } else {
-                    collapsed.push(c);
-                    prev_space = false;
-                }
-            }
-            collapsed
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
-}
 
 fn parse_ordered_list_line(trimmed: &str) -> Option<(String, String)> {
     let dot = trimmed.find(". ")?;
@@ -641,6 +95,15 @@ fn parse_ordered_list_line(trimmed: &str) -> Option<(String, String)> {
 }
 
 const PENDING_WIKILINK_ID: &str = "cinder_pending_wikilink_click";
+const PENDING_OPEN_CODE_IN_STAGE_ID: &str = "cinder_pending_open_code_in_stage";
+const PENDING_FILE_ACTION_ID: &str = "cinder_pending_file_action";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickedFileAction {
+    Open { path: String, line: Option<usize> },
+    Reveal { path: String },
+    CopyPath { path: String },
+}
 
 pub fn take_clicked_wikilink(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| {
@@ -651,6 +114,171 @@ pub fn take_clicked_wikilink(ctx: &egui::Context) -> Option<String> {
         }
         val
     })
+}
+
+pub fn take_open_code_in_stage(ctx: &egui::Context) -> Option<(String, String)> {
+    ctx.data_mut(|d| {
+        let id = egui::Id::new(PENDING_OPEN_CODE_IN_STAGE_ID);
+        let val = d.get_temp::<(String, String)>(id);
+        if val.is_some() {
+            d.remove::<(String, String)>(id);
+        }
+        val
+    })
+}
+
+pub fn take_clicked_file_action(ctx: &egui::Context) -> Option<ClickedFileAction> {
+    ctx.data_mut(|d| {
+        let id = egui::Id::new(PENDING_FILE_ACTION_ID);
+        let val = d.get_temp::<ClickedFileAction>(id);
+        if val.is_some() {
+            d.remove::<ClickedFileAction>(id);
+        }
+        val
+    })
+}
+
+pub fn parse_workspace_file_ref(token: &str) -> Option<(String, Option<usize>)> {
+    let mut s = token
+        .trim()
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '<' | '>'));
+    s = s.trim_end_matches(['.', ',', ';', '!', '?', ')']);
+    s = s.trim_start_matches('(');
+    if s.is_empty()
+        || s.len() > 260
+        || s.chars().any(char::is_whitespace)
+        || s.contains("://")
+        || s.starts_with("mailto:")
+    {
+        return None;
+    }
+
+    let mut line: Option<usize> = None;
+    if let Some((base, anchor)) = s.rsplit_once('#') {
+        if let Some(rest) = anchor.strip_prefix('L').or_else(|| anchor.strip_prefix('l')) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(n) = digits.parse::<usize>() {
+                    if n > 0 {
+                        line = Some(n);
+                        s = base;
+                    }
+                }
+            }
+        }
+    }
+
+    if line.is_none() {
+        if let Some((before_last, last_part)) = s.rsplit_once(':') {
+            if !last_part.is_empty() && last_part.chars().all(|c| c.is_ascii_digit()) {
+                if let Some((before_mid, mid_part)) = before_last.rsplit_once(':') {
+                    if !mid_part.is_empty() && mid_part.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(n) = mid_part.parse::<usize>() {
+                            if n > 0 {
+                                line = Some(n);
+                                s = before_mid;
+                            }
+                        }
+                    }
+                }
+                if line.is_none() {
+                    if let Ok(n) = last_part.parse::<usize>() {
+                        if n > 0 {
+                            line = Some(n);
+                            s = before_last;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if s.contains(':') {
+        return None;
+    }
+    let norm = s.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+
+    let filename = trimmed.rsplit('/').next()?;
+    let known_names = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "README.md",
+        "CHANGELOG.md",
+        "SECURITY.md",
+        "LICENSE",
+        "Makefile",
+        "Dockerfile",
+        "package.json",
+        "tsconfig.json",
+    ];
+    let has_known_ext = filename
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "rs" | "ts"
+                        | "tsx"
+                        | "js"
+                        | "jsx"
+                        | "mjs"
+                        | "py"
+                        | "go"
+                        | "c"
+                        | "cpp"
+                        | "cc"
+                        | "h"
+                        | "hpp"
+                        | "java"
+                        | "kt"
+                        | "swift"
+                        | "md"
+                        | "toml"
+                        | "json"
+                        | "yaml"
+                        | "yml"
+                        | "sh"
+                        | "ps1"
+                        | "css"
+                        | "scss"
+                        | "html"
+                        | "sql"
+                        | "tex"
+                        | "typ"
+                        | "rkt"
+                        | "txt"
+                        | "lock"
+                )
+        });
+    if !(known_names.contains(&filename) || has_known_ext) {
+        return None;
+    }
+    Some((trimmed.to_string(), line))
+}
+
+fn format_cinder_file_url(path: &str, line: Option<usize>) -> String {
+    match line {
+        Some(n) => format!("cinder-file://{path}#L{n}"),
+        None => format!("cinder-file://{path}"),
+    }
+}
+
+fn parse_cinder_file_url(url: &str) -> Option<(String, Option<usize>)> {
+    let rest = url.strip_prefix("cinder-file://")?;
+    if let Some((path, lstr)) = rest.rsplit_once("#L") {
+        let n = lstr.parse::<usize>().ok().filter(|&n| n > 0);
+        Some((path.to_string(), n))
+    } else {
+        Some((rest.to_string(), None))
+    }
 }
 
 pub fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
@@ -1141,7 +769,7 @@ pub(crate) fn build_inline_layout_job(
     } else {
         normal_font.clone()
     };
-    let mono_font = egui::FontId::monospace((p.base_font_size - 1.0).max(11.0));
+    let mono_font = egui::FontId::monospace(p.code_font_size);
 
     let normalized = normalize_inline_latex(text);
     let chars: Vec<char> = normalized.chars().collect();
@@ -1152,16 +780,33 @@ pub(crate) fn build_inline_layout_job(
             if let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '`') {
                 let slice: String = chars[i + 1..i + 1 + end_rel].iter().collect();
                 append_inline_file_badge(&mut job, &slice, p, &body_font, base_color);
-                job.append(
-                    &slice,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: mono_font.clone(),
-                        color: p.text,
-                        background: p.bg_card,
-                        ..Default::default()
-                    },
-                );
+                if let Some((file_path, file_line)) = parse_workspace_file_ref(&slice) {
+                    let start_c = job.text.chars().count();
+                    job.append(
+                        &slice,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: mono_font.clone(),
+                            color: p.accent,
+                            background: p.bg_card,
+                            underline: Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55)),
+                            ..Default::default()
+                        },
+                    );
+                    let end_c = job.text.chars().count();
+                    links.push((start_c..end_c, format_cinder_file_url(&file_path, file_line)));
+                } else {
+                    job.append(
+                        &slice,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: mono_font.clone(),
+                            color: p.text,
+                            background: p.bg_card,
+                            ..Default::default()
+                        },
+                    );
+                }
                 i += end_rel + 2;
                 continue;
             }
@@ -1412,6 +1057,10 @@ pub(crate) fn build_inline_layout_job(
                             let end_c = job.text.chars().count();
                             if let Some(clean_url) = normalize_clickable_url(&url_slice) {
                                 links.push((start_c..end_c, clean_url));
+                            } else if let Some((fp, fl)) = parse_workspace_file_ref(&url_slice)
+                                .or_else(|| parse_workspace_file_ref(&label))
+                            {
+                                links.push((start_c..end_c, format_cinder_file_url(&fp, fl)));
                             }
                             i = cp + 1;
                             continue;
@@ -1445,7 +1094,7 @@ pub(crate) fn build_inline_layout_job(
             }
         }
 
-        // Plain segment
+        // Plain segment (detect bare workspace file paths with `/` or known extension)
         let start = i;
         i += 1;
         while i < chars.len()
@@ -1463,19 +1112,103 @@ pub(crate) fn build_inline_layout_job(
             i += 1;
         }
         let slice: String = chars[start..i].iter().collect();
-        job.append(
-            &slice,
-            0.0,
-            egui::TextFormat {
+        if slice.contains('/') || slice.contains('.') {
+            let plain_fmt = egui::TextFormat {
                 font_id: body_font.clone(),
                 color: base_color,
                 ..Default::default()
-            },
-        );
+            };
+            let mut cursor_b = 0usize;
+            for (b_idx, ch) in slice.char_indices() {
+                if ch.is_whitespace() {
+                    if b_idx > cursor_b {
+                        let tok = &slice[cursor_b..b_idx];
+                        append_plain_token_or_file_link(
+                            &mut job,
+                            &mut links,
+                            tok,
+                            p,
+                            &body_font,
+                            &plain_fmt,
+                        );
+                    }
+                    let ch_end = b_idx + ch.len_utf8();
+                    job.append(&slice[b_idx..ch_end], 0.0, plain_fmt.clone());
+                    cursor_b = ch_end;
+                }
+            }
+            if cursor_b < slice.len() {
+                append_plain_token_or_file_link(
+                    &mut job,
+                    &mut links,
+                    &slice[cursor_b..],
+                    p,
+                    &body_font,
+                    &plain_fmt,
+                );
+            }
+        } else {
+            job.append(
+                &slice,
+                0.0,
+                egui::TextFormat {
+                    font_id: body_font.clone(),
+                    color: base_color,
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     job.wrap.max_width = max_width.max(40.0);
     (job, links)
+}
+
+fn append_plain_token_or_file_link(
+    job: &mut egui::text::LayoutJob,
+    links: &mut Vec<(std::ops::Range<usize>, String)>,
+    tok: &str,
+    p: &CinderPalette,
+    body_font: &egui::FontId,
+    plain_fmt: &egui::TextFormat,
+) {
+    let lead_trim = tok
+        .find(|c: char| !matches!(c, '(' | '[' | '\'' | '"' | '<'))
+        .unwrap_or(tok.len());
+    let lead = &tok[..lead_trim];
+    let rest = &tok[lead_trim..];
+    let trail_trim = rest
+        .rfind(|c: char| !matches!(c, '.' | ',' | ';' | '!' | '?' | ')' | ']' | '\'' | '"' | '>'))
+        .map(|idx| idx + rest[idx..].chars().next().map(char::len_utf8).unwrap_or(0))
+        .unwrap_or(0);
+    let core = &rest[..trail_trim];
+    let trail = &rest[trail_trim..];
+
+    if !core.is_empty() {
+        if let Some((fp, fl)) = parse_workspace_file_ref(core) {
+            if !lead.is_empty() {
+                job.append(lead, 0.0, plain_fmt.clone());
+            }
+            let start_c = job.text.chars().count();
+            job.append(
+                core,
+                0.0,
+                egui::TextFormat {
+                    font_id: body_font.clone(),
+                    color: p.accent,
+                    underline: Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)),
+                    ..Default::default()
+                },
+            );
+            let end_c = job.text.chars().count();
+            links.push((start_c..end_c, format_cinder_file_url(&fp, fl)));
+            if !trail.is_empty() {
+                job.append(trail, 0.0, plain_fmt.clone());
+            }
+            return;
+        }
+    }
+    job.append(tok, 0.0, plain_fmt.clone());
 }
 
 fn render_inline_text_with_width(
@@ -1493,6 +1226,7 @@ fn render_inline_text_with_width(
         let galley = ui.fonts(|f| f.layout_job(job));
         let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
         ui.painter().galley(rect.min, galley.clone(), base_color);
+        let ctx_menu_id = resp.id.with("cinder_file_ctx");
         if let Some(pos) = resp.hover_pos() {
             if let Some(url) = hit_test_galley_link(&galley, pos - rect.min, &links) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1505,13 +1239,85 @@ fn render_inline_text_with_width(
                             d.insert_temp(egui::Id::new(PENDING_WIKILINK_ID), target_owned);
                         });
                     }
+                } else if let Some((file_path, file_line)) = parse_cinder_file_url(url) {
+                    let hint = match file_line {
+                        Some(l) => format!(
+                            "Open in Stage: {file_path}:{l} (Right-click for more actions)"
+                        ),
+                        None => {
+                            format!("Open in Stage: {file_path} (Right-click for more actions)")
+                        }
+                    };
+                    resp.clone().on_hover_text(hint);
+                    if resp.secondary_clicked() {
+                        let p_clone = file_path.clone();
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(ctx_menu_id, (p_clone, file_line));
+                        });
+                    } else if resp.clicked() {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new(PENDING_FILE_ACTION_ID),
+                                ClickedFileAction::Open {
+                                    path: file_path,
+                                    line: file_line,
+                                },
+                            );
+                        });
+                    }
                 } else {
                     resp.clone().on_hover_text(format!("Open link: {url}"));
                     if resp.clicked() {
                         let _ = harness_tools::open_url_safely(url);
                     }
                 }
+            } else if resp.secondary_clicked() {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<(String, Option<usize>)>(ctx_menu_id);
+                });
             }
+        }
+        if let Some((ctx_path, ctx_line)) =
+            ui.ctx().data(|d| d.get_temp::<(String, Option<usize>)>(ctx_menu_id))
+        {
+            resp.context_menu(|ui| {
+                ui.label(egui::RichText::new(&ctx_path).monospace().small().color(p.muted));
+                ui.separator();
+                if ui.button("Open in Stage").clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new(PENDING_FILE_ACTION_ID),
+                            ClickedFileAction::Open {
+                                path: ctx_path.clone(),
+                                line: ctx_line,
+                            },
+                        );
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Reveal in File Manager").clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new(PENDING_FILE_ACTION_ID),
+                            ClickedFileAction::Reveal {
+                                path: ctx_path.clone(),
+                            },
+                        );
+                    });
+                    ui.close_menu();
+                }
+                if ui.button("Copy Path").clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::new(PENDING_FILE_ACTION_ID),
+                            ClickedFileAction::CopyPath {
+                                path: ctx_path.clone(),
+                            },
+                        );
+                    });
+                    ui.close_menu();
+                }
+            });
         }
     }
 }
@@ -1527,7 +1333,7 @@ pub fn build_user_inline_job(
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let body_font = egui::FontId::proportional(p.base_font_size);
-    let mono_font = egui::FontId::monospace((p.base_font_size - 1.0).max(11.0));
+    let mono_font = egui::FontId::monospace(p.code_font_size);
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
@@ -1820,6 +1626,29 @@ pub fn render_markdown(
                                                         d.insert_temp(
                                                             egui::Id::new(
                                                                 "cinder_pending_save_code",
+                                                            ),
+                                                            (suggested, code.clone()),
+                                                        );
+                                                    });
+                                                }
+                                                if ghost_button(
+                                                    ui,
+                                                    p,
+                                                    egui::RichText::new("Open in Stage")
+                                                        .small()
+                                                        .color(p.muted),
+                                                )
+                                                .on_hover_text("Open this snippet in Stage Editor")
+                                                .clicked()
+                                                {
+                                                    let suggested = infer_code_snippet_filename(
+                                                        syntax_lang,
+                                                        code,
+                                                    );
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(
+                                                            egui::Id::new(
+                                                                PENDING_OPEN_CODE_IN_STAGE_ID,
                                                             ),
                                                             (suggested, code.clone()),
                                                         );
@@ -2214,270 +2043,6 @@ fn paint_table_column_hairlines(
     }
 }
 
-pub fn highlight_code_job(code: &str, lang: &str, p: &CinderPalette) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let mono = egui::FontId::monospace((p.base_font_size - 1.0).max(11.0));
-    let lang_lower = lang.trim().to_ascii_lowercase();
-    let hash_comments = matches!(
-        lang_lower.as_str(),
-        "py" | "python" | "toml" | "sh" | "bash" | "zsh" | "ps1" | "powershell" | "yaml" | "yml"
-    );
-
-    let push_span = |job: &mut egui::text::LayoutJob, s: &str, color: Color32, italics: bool| {
-        if s.is_empty() {
-            return;
-        }
-        job.append(
-            s,
-            0.0,
-            egui::TextFormat {
-                font_id: mono.clone(),
-                color,
-                italics,
-                ..Default::default()
-            },
-        );
-    };
-
-    let is_keyword = |w: &str| -> bool {
-        matches!(
-            w,
-            "fn" | "pub"
-                | "let"
-                | "mut"
-                | "const"
-                | "static"
-                | "async"
-                | "await"
-                | "impl"
-                | "trait"
-                | "struct"
-                | "enum"
-                | "type"
-                | "match"
-                | "if"
-                | "else"
-                | "for"
-                | "while"
-                | "loop"
-                | "return"
-                | "break"
-                | "continue"
-                | "use"
-                | "mod"
-                | "crate"
-                | "self"
-                | "Self"
-                | "where"
-                | "in"
-                | "as"
-                | "def"
-                | "class"
-                | "import"
-                | "from"
-                | "try"
-                | "except"
-                | "finally"
-                | "with"
-                | "lambda"
-                | "yield"
-                | "pass"
-                | "raise"
-                | "function"
-                | "var"
-                | "export"
-                | "default"
-                | "interface"
-                | "extends"
-                | "implements"
-                | "new"
-                | "typeof"
-                | "true"
-                | "false"
-                | "null"
-                | "None"
-                | "Some"
-                | "Ok"
-                | "Err"
-                | "and"
-                | "or"
-                | "not"
-        )
-    };
-
-    for line in code.split_inclusive('\n') {
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let rest = &line[i..];
-
-            if rest.starts_with("//") {
-                push_span(&mut job, rest, p.muted, true);
-                break;
-            }
-            if bytes[i] == b'#'
-                && hash_comments
-                && !rest.starts_with("#[")
-                && !rest.starts_with("#![")
-            {
-                push_span(&mut job, rest, p.muted, true);
-                break;
-            }
-            if (rest.starts_with("#[") || rest.starts_with("#![")) && !hash_comments {
-                if let Some(close) = rest.find(']') {
-                    let end = i + close + 1;
-                    push_span(&mut job, &line[i..end], p.purple, false);
-                    i = end;
-                    continue;
-                }
-            }
-
-            if bytes[i] == b'"' || bytes[i] == b'`' || bytes[i] == b'\'' {
-                let delim = bytes[i];
-                let mut has_close = delim != b'\'' || !matches!(lang_lower.as_str(), "rs" | "rust");
-                let mut j = i + 1;
-                if !has_close {
-                    // For Rust, check if `'x'` character literal vs lifetime `'a`
-                    while j < bytes.len() {
-                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                            j += 2;
-                            continue;
-                        }
-                        if bytes[j] == b'\'' {
-                            has_close = (j - i) <= 4;
-                            break;
-                        }
-                        if bytes[j].is_ascii_whitespace() || j - i > 4 {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    j = i + 1;
-                }
-                if has_close {
-                    while j < bytes.len() {
-                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                            j += 2;
-                            continue;
-                        }
-                        if bytes[j] == delim {
-                            j += 1;
-                            break;
-                        }
-                        if bytes[j] == b'\n' {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    push_span(&mut job, &line[i..j], p.green, false);
-                    i = j;
-                    continue;
-                }
-            }
-
-            if bytes[i].is_ascii_digit()
-                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-            {
-                let mut j = i + 1;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'.'
-                        || bytes[j] == b'_')
-                {
-                    j += 1;
-                }
-                push_span(&mut job, &line[i..j], p.purple, false);
-                i = j;
-                continue;
-            }
-
-            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                let mut j = i + 1;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    j += 1;
-                }
-                let word = &line[i..j];
-                if j < bytes.len() && bytes[j] == b'!' {
-                    j += 1;
-                    push_span(&mut job, &line[i..j], p.purple, false);
-                } else if is_keyword(word) {
-                    push_span(&mut job, word, p.purple, false);
-                } else if word.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
-                    && word.len() > 1
-                {
-                    push_span(&mut job, word, p.accent_hot, false);
-                } else {
-                    push_span(&mut job, word, p.text, false);
-                }
-                i = j;
-                continue;
-            }
-
-            let ch = rest.chars().next().unwrap();
-            let next = i + ch.len_utf8();
-            push_span(&mut job, &line[i..next], p.text, false);
-            i = next;
-        }
-    }
-
-    job
-}
-
-pub fn infer_code_snippet_filename(lang: &str, code: &str) -> String {
-    for line in code.lines().take(3) {
-        let trimmed = line.trim();
-        let comment_rest = trimmed
-            .strip_prefix(";;")
-            .or_else(|| trimmed.strip_prefix(';'))
-            .or_else(|| trimmed.strip_prefix("//"))
-            .or_else(|| trimmed.strip_prefix('#'))
-            .or_else(|| trimmed.strip_prefix("--"))
-            .or_else(|| trimmed.strip_prefix("/*").map(|s| s.trim_end_matches("*/")));
-        if let Some(rest) = comment_rest {
-            for tok in rest.split_whitespace() {
-                let clean = tok.trim_matches(|c: char| matches!(c, ':' | '`' | '\'' | '"' | '(' | ')'));
-                if let Some((stem, ext)) = clean.rsplit_once('.') {
-                    if !stem.is_empty()
-                        && stem.len() <= 48
-                        && !ext.is_empty()
-                        && ext.len() <= 6
-                        && stem
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
-                    {
-                        return clean.to_string();
-                    }
-                }
-            }
-        }
-    }
-
-    let ext = match lang.trim().to_ascii_lowercase().as_str() {
-        "racket" | "rkt" | "scheme" => "rkt",
-        "python" | "py" => "py",
-        "rust" | "rs" => "rs",
-        "javascript" | "js" => "js",
-        "typescript" | "ts" => "ts",
-        "c" => "c",
-        "cpp" | "c++" | "cxx" => "cpp",
-        "java" => "java",
-        "go" => "go",
-        "html" => "html",
-        "css" => "css",
-        "json" => "json",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        "sql" => "sql",
-        "tex" | "latex" => "tex",
-        "typ" | "typst" => "typ",
-        "md" | "markdown" => "md",
-        "sh" | "bash" => "sh",
-        "ps1" | "powershell" => "ps1",
-        _ => "txt",
-    };
-    format!("snippet.{ext}")
-}
 
 pub fn code_box_default_height(
     line_count: usize,
@@ -2583,98 +2148,6 @@ pub fn render_resizable_text_box(
     ui.data_mut(|d| d.insert_temp(size_id, (cur_h, user_resized)));
 }
 
-pub fn render_diff(ui: &mut egui::Ui, p: &CinderPalette, diff_text: &str, id_key: &str) {
-    let lines: Vec<&str> = diff_text.lines().take(1500).collect();
-    let line_count = lines.len().max(1);
-    let (default_h, natural_h) = code_box_default_height(line_count, 11.5, 240.0, 80.0, 960.0);
-    let size_id = ui.make_persistent_id(("diff_size", id_key));
-    let (mut cur_h, mut user_resized) = ui
-        .data(|d| d.get_temp::<(f32, bool)>(size_id))
-        .unwrap_or((default_h, false));
-    cur_h = cur_h.clamp(80.0, 960.0);
-
-    Frame::new()
-        .fill(p.bg_sidebar)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            if natural_h > default_h + 8.0 || user_resized {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("diff · {line_count} lines"))
-                            .size(10.5)
-                            .monospace()
-                            .color(p.muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let is_expanded = cur_h > default_h + 8.0;
-                        let toggle_label = if is_expanded { "Collapse" } else { "Expand" };
-                        if ghost_button(
-                            ui,
-                            p,
-                            egui::RichText::new(toggle_label).small().color(p.muted),
-                        )
-                        .clicked()
-                        {
-                            if is_expanded {
-                                cur_h = default_h;
-                                user_resized = false;
-                            } else {
-                                cur_h = natural_h;
-                                user_resized = true;
-                            }
-                        }
-                    });
-                });
-                ui.add_space(2.0);
-            }
-
-            let mut scroll = egui::ScrollArea::both()
-                .id_salt(("diff_scroll", id_key))
-                .max_height(cur_h);
-            if user_resized {
-                scroll = scroll.min_scrolled_height(cur_h);
-            }
-            scroll.show(ui, |ui| {
-                if user_resized {
-                    ui.set_min_height((cur_h - 6.0).max(40.0));
-                }
-                for line in lines {
-                    let color = if line.starts_with('+') && !line.starts_with("+++") {
-                        p.green
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        p.red
-                    } else if line.starts_with("@@") {
-                        p.purple
-                    } else {
-                        p.muted
-                    };
-                    ui.label(
-                        egui::RichText::new(line)
-                            .monospace()
-                            .size(11.5)
-                            .color(color),
-                    );
-                }
-            });
-
-            if natural_h > default_h + 8.0 || line_count >= 3 || user_resized {
-                render_vertical_resize_handle(
-                    ui,
-                    p,
-                    &mut cur_h,
-                    &mut user_resized,
-                    default_h,
-                    natural_h,
-                    80.0,
-                    960.0,
-                    ("diff_handle", id_key),
-                );
-            }
-        });
-    ui.data_mut(|d| d.insert_temp(size_id, (cur_h, user_resized)));
-}
 
 #[cfg(test)]
 mod tests {
@@ -2880,5 +2353,104 @@ mod tests {
         assert!(!job.text.contains("$O(n"), "got {:?}", job.text);
         assert!(job.text.contains("$50"), "got {:?}", job.text);
         assert!(job.text.contains("$100"), "got {:?}", job.text);
+    }
+
+    #[test]
+    fn parse_workspace_file_ref_parses_paths_lines_and_rejects_urls() {
+        assert_eq!(
+            parse_workspace_file_ref("crates/cinder-gui/src/lib.rs:42"),
+            Some(("crates/cinder-gui/src/lib.rs".into(), Some(42)))
+        );
+        assert_eq!(
+            parse_workspace_file_ref("./README.md#L10-L20"),
+            Some(("README.md".into(), Some(10)))
+        );
+        assert_eq!(
+            parse_workspace_file_ref("src\\main.rs:12:5"),
+            Some(("src/main.rs".into(), Some(12)))
+        );
+        assert_eq!(
+            parse_workspace_file_ref("Cargo.toml"),
+            Some(("Cargo.toml".into(), None))
+        );
+        assert_eq!(
+            parse_workspace_file_ref("https://example.com/src/main.rs"),
+            None
+        );
+        assert_eq!(parse_workspace_file_ref("../secret.txt"), None);
+        assert_eq!(parse_workspace_file_ref("v0.11.0"), None);
+        assert_eq!(parse_workspace_file_ref("12:30"), None);
+        assert_eq!(parse_workspace_file_ref("foo()"), None);
+    }
+
+    #[test]
+    fn markdown_and_code_caches_evict_oldest_half_and_keep_recent() {
+        let p = CinderPalette::from_ui(&harness_store::UiCustomization::default());
+
+        // Populate MD_AST_CACHE past its 512 capacity
+        let old_md = "# Old doc 0\n\nBody 0";
+        let old_arc = parse_markdown_blocks_cached(old_md);
+        for i in 1..=515 {
+            let doc = format!("# Doc {i}\n\nParagraph {i}");
+            let _ = parse_markdown_blocks_cached(&doc);
+        }
+        let recent_md = "# Doc 515\n\nParagraph 515";
+        let recent_arc = parse_markdown_blocks_cached(recent_md);
+        // Re-fetching recent entry after eviction should hit the cached Arc
+        let recent_again = parse_markdown_blocks_cached(recent_md);
+        assert!(
+            Arc::ptr_eq(&recent_arc, &recent_again),
+            "most recent AST entry should be retained after half-eviction"
+        );
+        // Oldest entry was evicted, so re-parsing produces a fresh Arc
+        let old_rebuilt = parse_markdown_blocks_cached(old_md);
+        assert!(
+            !Arc::ptr_eq(&old_arc, &old_rebuilt),
+            "oldest AST entry should have been evicted"
+        );
+
+        // Populate CODE_JOB_CACHE past its 256 capacity
+        let old_code = "let x0 = 0;";
+        let old_job = highlight_code_job_cached(old_code, "rust", &p, 400.0);
+        for i in 1..=260 {
+            let code = format!("let x{i} = {i};");
+            let _ = highlight_code_job_cached(&code, "rust", &p, 400.0);
+        }
+        let recent_code = "let x260 = 260;";
+        let recent_job = highlight_code_job_cached(recent_code, "rust", &p, 400.0);
+        let recent_job_again = highlight_code_job_cached(recent_code, "rust", &p, 400.0);
+        assert!(
+            Arc::ptr_eq(&recent_job, &recent_job_again),
+            "most recent highlighted LayoutJob should be retained after half-eviction"
+        );
+        let old_job_rebuilt = highlight_code_job_cached(old_code, "rust", &p, 400.0);
+        assert!(
+            !Arc::ptr_eq(&old_job, &old_job_rebuilt),
+            "oldest highlighted LayoutJob should have been evicted"
+        );
+    }
+
+    #[test]
+    fn code_highlight_cache_invalidates_on_code_font_size_and_math_caps_recursion() {
+        let mut ui = harness_store::UiCustomization::default();
+        let p_sm = CinderPalette::from_ui(&ui);
+        ui.code_font_scale = "xl".into();
+        let p_xl = CinderPalette::from_ui(&ui);
+        assert!(p_xl.code_font_size > p_sm.code_font_size);
+
+        let j_sm = highlight_code_job_cached("fn f() -> usize { 1 }", "rust", &p_sm, 400.0);
+        let j_xl = highlight_code_job_cached("fn f() -> usize { 1 }", "rust", &p_xl, 400.0);
+        assert!(!Arc::ptr_eq(&j_sm, &j_xl));
+        assert!(
+            (j_xl.sections[0].format.font_id.size - p_xl.code_font_size).abs() < 0.01,
+            "code highlight section should reflect custom code_font_size"
+        );
+
+        let mut nested = "x".to_string();
+        for _ in 0..200 {
+            nested = format!(r"\frac{{{nested}}}{{2}}");
+        }
+        let out = render_math_unicode(&nested);
+        assert!(!out.is_empty());
     }
 }

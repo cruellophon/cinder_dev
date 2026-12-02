@@ -73,15 +73,35 @@ pub(crate) fn build_heuristic_compaction_summary(older: &[ChatMessage]) -> Strin
     )
 }
 
+fn truncate_historical_tool_outputs(messages: &mut [ChatMessage], max_chars: usize) {
+    for m in messages.iter_mut() {
+        for tc in &mut m.tool_calls {
+            if tc.output.chars().count() > max_chars {
+                tc.output = truncate_middle_utf8(&tc.output, max_chars);
+            }
+        }
+    }
+}
+
 pub async fn compact_session_context(store: &CinderStore, session_id: &str) -> anyhow::Result<Session> {
     store
         .update(|s| {
             let sess = s.sessions.iter_mut().find(|x| x.id == session_id)?;
-            let keep_tail = 4usize;
-            if sess.messages.len() <= keep_tail + 1 {
+            let wire_chars: usize = sess
+                .messages
+                .iter()
+                .rev()
+                .take(16)
+                .map(|m| m.content.len())
+                .sum();
+            let keep_tail = if sess.messages.len() > 5 {
+                4usize
+            } else if sess.messages.len() >= 2 && wire_chars > 8_000 {
+                sess.messages.len() / 2
+            } else {
                 return Some(sess.clone());
-            }
-            let split_idx = sess.messages.len().saturating_sub(keep_tail);
+            };
+            let split_idx = sess.messages.len().saturating_sub(keep_tail).max(1);
             let older = &sess.messages[..split_idx];
             let content = build_heuristic_compaction_summary(older);
 
@@ -109,6 +129,7 @@ pub async fn compact_session_context(store: &CinderStore, session_id: &str) -> a
 
             let mut compacted = vec![summary_msg];
             compacted.extend(sess.messages.drain(split_idx..));
+            truncate_historical_tool_outputs(&mut compacted, 1_200);
             sess.messages = compacted;
             sess.updated_at = Utc::now();
             Some(sess.clone())
@@ -126,11 +147,21 @@ pub async fn compact_session_context_with_llm(
     let Some(sess_snap) = snap.sessions.iter().find(|x| x.id == session_id) else {
         anyhow::bail!("Session not found");
     };
-    let keep_tail = 4usize;
-    if sess_snap.messages.len() <= keep_tail + 1 {
+    let wire_chars: usize = sess_snap
+        .messages
+        .iter()
+        .rev()
+        .take(16)
+        .map(|m| m.content.len())
+        .sum();
+    let keep_tail = if sess_snap.messages.len() > 5 {
+        4usize
+    } else if sess_snap.messages.len() >= 2 && wire_chars > 8_000 {
+        sess_snap.messages.len() / 2
+    } else {
         return Ok(sess_snap.clone());
-    }
-    let split_idx = sess_snap.messages.len().saturating_sub(keep_tail);
+    };
+    let split_idx = sess_snap.messages.len().saturating_sub(keep_tail).max(1);
     let older = &sess_snap.messages[..split_idx];
     let heuristic_fallback = build_heuristic_compaction_summary(older);
 
@@ -274,6 +305,7 @@ pub struct ContextBudgetBreakdown {
     pub memory_tokens: usize,
     pub chat_tokens: usize,
     pub tool_tokens: usize,
+    pub archived_tool_tokens: usize,
     pub total_tokens: usize,
     pub limit_tokens: usize,
     pub pct: f32,
@@ -289,16 +321,37 @@ pub fn estimate_session_context_budget(
     let rules_tokens = workspace_rules.len().div_ceil(4);
     let memory_tokens = memory_chars.div_ceil(4);
 
+    // Match `run_turn_with_routing`: only the most recent 16 messages are sent on the wire,
+    // and historical completed `tool_calls` are stored locally for UI inspection rather than
+    // re-sent verbatim on subsequent turns (unless the current turn is paused mid-tool).
+    let len = sess.messages.len();
+    let wire_start = len.saturating_sub(16);
+    let wire_slice = &sess.messages[wire_start..];
+    let has_paused_turn = sess.pending_approval.is_some() || sess.pending_fallback.is_some();
+
     let mut chat_chars = 0usize;
-    let mut tool_chars = 0usize;
-    for m in &sess.messages {
+    let mut active_tool_chars = 0usize;
+    let mut archived_tool_chars = 0usize;
+    for (idx, m) in wire_slice.iter().enumerate() {
         chat_chars += m.content.len() + 24;
+        let is_active_paused_msg = has_paused_turn && idx + 1 == wire_slice.len();
         for t in &m.tool_calls {
-            tool_chars += t.name.len() + t.arguments_json.len() + t.output.len() + 32;
+            let tlen = t.name.len() + t.arguments_json.len() + t.output.len() + 32;
+            if is_active_paused_msg {
+                active_tool_chars += tlen;
+            } else {
+                archived_tool_chars += tlen;
+            }
+        }
+    }
+    for m in &sess.messages[..wire_start] {
+        for t in &m.tool_calls {
+            archived_tool_chars += t.name.len() + t.arguments_json.len() + t.output.len() + 32;
         }
     }
     let chat_tokens = chat_chars.div_ceil(4);
-    let tool_tokens = tool_chars.div_ceil(4);
+    let tool_tokens = active_tool_chars.div_ceil(4);
+    let archived_tool_tokens = archived_tool_chars.div_ceil(4);
     let total_tokens = system_tokens + rules_tokens + memory_tokens + chat_tokens + tool_tokens;
     let limit_tokens = model_ctx_limit.max(1);
     let pct = total_tokens as f32 / limit_tokens as f32;
@@ -309,6 +362,7 @@ pub fn estimate_session_context_budget(
         memory_tokens,
         chat_tokens,
         tool_tokens,
+        archived_tool_tokens,
         total_tokens,
         limit_tokens,
         pct,
@@ -457,7 +511,7 @@ mod tests {
 
     #[test]
     fn context_budget_breakdown_sums_components_and_percentage() {
-        let sess = Session {
+        let mut sess = Session {
             id: "s1".into(),
             title: "Test".into(),
             workspace_path: String::new(),
@@ -500,18 +554,123 @@ mod tests {
             pending_fallback: None,
             checkpoints: Vec::new(),
             artifacts: Vec::new(),
+            pinned: false,
+            archived: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
 
+        // Completed historical tool calls stay off-wire and count under `archived_tool_tokens`.
         let b = estimate_session_context_budget(&sess, "Rule one", 80, 10_000);
         assert_eq!(b.system_tokens, 650);
         assert_eq!(b.rules_tokens, 2);
         assert_eq!(b.memory_tokens, 20);
         assert_eq!(b.chat_tokens, 106);
-        assert_eq!(b.tool_tokens, 100);
-        assert_eq!(b.total_tokens, 650 + 2 + 20 + 106 + 100);
-        assert!((b.pct - (878.0 / 10_000.0)).abs() < 0.0001);
+        assert_eq!(b.tool_tokens, 0);
+        assert_eq!(b.archived_tool_tokens, 100);
+        assert_eq!(b.total_tokens, 650 + 2 + 20 + 106);
+        assert!((b.pct - (778.0 / 10_000.0)).abs() < 0.0001);
+
+        // When paused mid-turn (pending_fallback or pending_approval), latest tool calls are active on-wire.
+        sess.pending_fallback = Some(harness_store::PendingModelFallback {
+            id: "pf1".into(),
+            failed_model_id: "m".into(),
+            error_summary: "err".into(),
+            reason: "429".into(),
+            candidates: Vec::new(),
+            mode: AgentMode::Auto,
+            agent_history_json: "[]".into(),
+            step_index: 1,
+        });
+        let b_paused = estimate_session_context_budget(&sess, "Rule one", 80, 10_000);
+        assert_eq!(b_paused.tool_tokens, 100);
+        assert_eq!(b_paused.archived_tool_tokens, 0);
+        assert_eq!(b_paused.total_tokens, 650 + 2 + 20 + 106 + 100);
+    }
+
+    #[test]
+    fn heuristic_compaction_triggers_on_heavy_short_session_and_truncates_tools() {
+        let dir = std::env::temp_dir().join(format!("cinder_compact_short_{}", Uuid::new_v4()));
+        let paths = harness_store::CinderPaths {
+            app_data_dir: dir.clone(),
+            engines_dir: dir.join("engines"),
+            state_file: dir.join("state.json"),
+            default_vault_dir: dir.join("models"),
+        };
+        let store = CinderStore::init(paths).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sid = "s_heavy".to_string();
+            let now = Utc::now();
+            let mk_msg = |id: &str, role: &str, text_len: usize, tool_out_len: usize| ChatMessage {
+                id: id.into(),
+                role: role.into(),
+                content: "w".repeat(text_len),
+                thinking: None,
+                model_id: Some("local::gemma4:12b".into()),
+                latency_ms: Some(10),
+                prompt_tokens: Some(100),
+                completion_tokens: Some(50),
+                tool_calls: if tool_out_len > 0 {
+                    vec![ToolCallRecord {
+                        id: format!("tc_{id}"),
+                        name: "read_file".into(),
+                        arguments_json: "{}".into(),
+                        status: "completed".into(),
+                        output: "t".repeat(tool_out_len),
+                        diff: None,
+                        file_path: None,
+                        risk_tier: None,
+                        subagent_summary: None,
+                        subagent_model: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                compare_partner: None,
+                checkpoint_id: None,
+                plan_artifact: None,
+                orchestrator_phases: Vec::new(),
+                attached_files: Vec::new(),
+                attachments: Vec::new(),
+                artifact_id: None,
+                fallback_from_model_id: None,
+                fallback_reason: None,
+                created_at: now,
+            };
+            store
+                .update(|s| {
+                    s.sessions.push(Session {
+                        id: sid.clone(),
+                        title: "Heavy short".into(),
+                        workspace_path: String::new(),
+                        mode: AgentMode::Auto,
+                        messages: vec![
+                            mk_msg("m1", "user", 4_500, 0),
+                            mk_msg("m2", "assistant", 4_500, 4_000),
+                            mk_msg("m3", "user", 500, 3_000),
+                        ],
+                        pending_approval: None,
+                        active_plan: None,
+                        pending_question: None,
+                        pending_fallback: None,
+                        checkpoints: Vec::new(),
+                        artifacts: Vec::new(),
+                        pinned: false,
+                        archived: false,
+                        created_at: now,
+                        updated_at: now,
+                    });
+                })
+                .await
+                .unwrap();
+
+            let updated = compact_session_context(&store, &sid).await.unwrap();
+            assert_eq!(updated.messages.len(), 2);
+            assert!(updated.messages[0].content.contains("Compacted Context Summary"));
+            assert!(updated.messages[1].tool_calls[0].output.chars().count() < 1_400);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

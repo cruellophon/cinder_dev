@@ -1,4 +1,4 @@
-# Cinder (v0.10.0)
+# Cinder (v0.11.0)
 
 > A local-first, 100% pure-Rust desktop agentic IDE, Obsidian-compatible Knowledge Vault, and GGUF model forge powered by a native `eframe` / `egui` GPU frontend (`cinder-gui`) and modular backend crates — zero Electron, zero WebView bloat, and strict network privacy controls.
 
@@ -8,6 +8,11 @@ Repository: <https://github.com/cruellophon/cinder_dev>
 
 ## Core Capabilities
 
+- **v0.11.0 Polish, Speed & Ergonomics (`harness-*`, `cinder-gui`):**
+  - **Modular Crate Architecture & Async I/O:** Split monolithic modules in `harness-tools` (`shell.rs`, `web.rs`), `harness-models` (`hardware.rs`, `vram.rs`, `vault_scan.rs`, `downloads.rs`, `server.rs`), `harness-core` (`prompt_builder.rs`, `agent_loop.rs`, `turn.rs`), `cinder-gui/src/backend/` (`mod.rs`, `snapshot.rs`, `chat_ops.rs`, `workspace_ops.rs`, `forge_ops.rs`), and `cinder-gui/src/markdown/` (`mod.rs`, `math.rs`, `highlight.rs`), paired with `OnceLock` regexes, `Arc`-shared `UiSnapshot` collections, half-eviction AST/highlight caches, and off-thread `spawn_blocking` attachment ingestion.
+  - **Provider Resilience & Live Telemetry:** Adaptive local/reasoning/fast provider timeouts, OpenRouter per-token pricing extraction (`prompt_price_per_token`, `completion_price_per_token`), live mid-stream throughput updates across SSE/loopback/Anthropic/Gemini/OpenAI-compat, and Apple Silicon `vm_stat` live memory telemetry.
+  - **Chat, Composer & Spend Monitor:** Smart auto-scroll with floating `↓ Latest` pill, per-session drafts/attachments, `ArrowUp`/`ArrowDown` prompt history, `★` favorite models + `Ctrl+Shift+M` quick cycler, keyboard Mode/Model navigation, focus-aware `Ctrl+F` chat find bar, bubble `Fork` & `Export .md`, `Retry` timer fix, Cloud→Local `≥75%` handoff banner, and Token Monitor live USD spend + soft budget threshold + 60-sample VRAM sparkline.
+  - **Workspace, Sidebar & Stage Editor UX:** Persisted window geometry/split ratios, sidebar session Pin/Archive, clickable workspace `file:line` hyperlinks with right-click Open/Reveal/Copy actions, code block `Open in Stage`, dirty-tab close confirmation, `# Lines` / `Wrap` toggles, target-line jump, and `Send Selection to Chat`.
 - **v0.10.0 Hardened & Fast (`harness-store`, `harness-net`, `harness-tools`, `harness-core`, `cinder-gui`):**
   - **Per-Session Storage & Snapshot Caching:** Splits chat transcripts into individual atomic `sessions/<id>.json` files with automatic legacy `state.json` migration, pairs with TTL-cached workspace/model snapshot scanning in `backend.rs`, and exports a secret-free **Copy Diagnostics** report in Privacy Settings alongside structured `tracing` logs.
   - **Shell & Network Hardening:** Fixes `verify_workspace("auto")` resolution across tools and streaming dispatch, adds PowerShell backtick/call-operator/alias obfuscation guards, and makes `NetworkGate` fail closed to `PrivacyMode::StrictLocal` on poisoned locks.
@@ -92,8 +97,8 @@ cargo build --release --bin cinder
 ```
 
 - **Windows:** Copy standalone executable (`target\release\cinder.exe`) to `release\cinder.exe`.
-- **macOS (Prebuilt Releases & Bundle):** Download `cinder-macos-apple-silicon.dmg` (Apple Silicon) or `cinder-macos-intel.dmg` (Intel) — or matching `.zip` bundles — from GitHub Releases and drag `Cinder.app` to `/Applications`. Because release bundles are ad-hoc signed, if macOS Gatekeeper blocks first launch, run `xattr -dr com.apple.quarantine /Applications/Cinder.app` (or right-click → Open). To package from source: `bash scripts/bundle-macos-app.sh target/release/cinder dist native 0.10.0`
-- **Linux archive:** `bash scripts/package-linux.sh target/release/cinder dist 0.10.0`
+- **macOS (Prebuilt Releases & Bundle):** Download `cinder-macos-apple-silicon.dmg` (Apple Silicon) or `cinder-macos-intel.dmg` (Intel) — or matching `.zip` bundles — from GitHub Releases and drag `Cinder.app` to `/Applications`. Because release bundles are ad-hoc signed, if macOS Gatekeeper blocks first launch, run `xattr -dr com.apple.quarantine /Applications/Cinder.app` (or right-click → Open). To package from source: `bash scripts/bundle-macos-app.sh target/release/cinder dist native 0.11.0`
+- **Linux archive:** `bash scripts/package-linux.sh target/release/cinder dist 0.11.0`
 
 ### Runtime Flags & Environment Variables
 - `--open-stage` / `--open-graph` / `--open-file <rel_path>` / `--open-settings` / `--open-memory` / `--open-automations` / `--open-forge` / `--open-customizations` — open directly into a specific panel or workspace file

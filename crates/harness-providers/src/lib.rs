@@ -7,8 +7,9 @@ mod openai_compat;
 pub(crate) use anthropic::complete_anthropic;
 pub use discovery::{
     evaluate_openrouter_account_has_credits, is_openrouter_model_free,
-    openrouter_model_priority_rank, probe_gemini_model_live, sync_google_models,
-    verify_and_discover_provider_models, ProviderVerifyStatus,
+    is_unsupported_openrouter_chat_model, openrouter_model_priority_rank,
+    probe_gemini_model_live, sync_google_models, verify_and_discover_provider_models,
+    ProviderVerifyStatus,
 };
 pub(crate) use gemini::complete_gemini;
 #[cfg(test)]
@@ -602,6 +603,36 @@ pub async fn complete_interactive(
     Ok(CompletionOutcome::Completed(resp))
 }
 
+/// Adaptive `(first_byte_timeout, chunk_stall_timeout)` tuned per backend and model class.
+pub fn adaptive_timeouts_for_request(model_id: &str, is_local: bool) -> (Duration, Duration) {
+    if is_local {
+        return (Duration::from_secs(120), Duration::from_secs(120));
+    }
+    let lower = model_id.to_ascii_lowercase();
+    let is_reasoning = lower.contains("thinking")
+        || lower.contains("reason")
+        || lower.contains("-r1")
+        || lower.contains("deepseek-r1")
+        || lower.contains("qwq")
+        || lower.contains("/o1")
+        || lower.contains("/o3")
+        || lower.contains("/o4")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.contains("gpt-5")
+        || lower.contains("gpt-6")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("gemini-2.5")
+        || lower.contains("gemini-3");
+    if is_reasoning {
+        (Duration::from_secs(120), Duration::from_secs(90))
+    } else {
+        (Duration::from_secs(60), Duration::from_secs(45))
+    }
+}
+
 pub fn is_local_transport_error(err_str: &str) -> bool {
     let lower = err_str.to_ascii_lowercase();
     lower.contains("connection")
@@ -1044,6 +1075,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: false,
             },
             ModelCatalogEntry {
@@ -1059,6 +1092,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: false,
             },
         ];
@@ -1119,6 +1154,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: false,
             },
             ModelCatalogEntry {
@@ -1134,6 +1171,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: false,
             },
             ModelCatalogEntry {
@@ -1149,6 +1188,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: true,
             },
             ModelCatalogEntry {
@@ -1164,6 +1205,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: false,
             },
             ModelCatalogEntry {
@@ -1179,6 +1222,8 @@ mod tests {
                 reachable: true,
                 reachability_reason: String::new(),
                 antigravity_alias: None,
+                prompt_price_per_token: None,
+                completion_price_per_token: None,
                 requires_payment: false,
             },
         ];
@@ -1715,5 +1760,41 @@ mod tests {
         assert_eq!(ids[2], "google/gemini-2.5-pro");
         assert_eq!(ids[3], "deepseek/deepseek-r1");
         assert_eq!(ids[4], "nousresearch/hermes-3-llama-3.1-405b");
+    }
+
+    #[test]
+    fn openrouter_filter_rejects_batch_and_non_chat_models() {
+        assert!(is_unsupported_openrouter_chat_model(
+            "openai/gpt-6.2-astra-pro:batch"
+        ));
+        assert!(is_unsupported_openrouter_chat_model(
+            "openai/text-embedding-3-large"
+        ));
+        assert!(!is_unsupported_openrouter_chat_model(
+            "openai/gpt-6.2-astra-pro"
+        ));
+        assert!(!is_unsupported_openrouter_chat_model(
+            "anthropic/claude-sonnet-4"
+        ));
+    }
+
+    #[test]
+    fn adaptive_timeouts_tune_local_reasoning_and_fast_models() {
+        assert_eq!(
+            adaptive_timeouts_for_request("local::qwen3", true),
+            (Duration::from_secs(120), Duration::from_secs(120))
+        );
+        assert_eq!(
+            adaptive_timeouts_for_request("anthropic/claude-sonnet-4", false),
+            (Duration::from_secs(120), Duration::from_secs(90))
+        );
+        assert_eq!(
+            adaptive_timeouts_for_request("deepseek/deepseek-r1", false),
+            (Duration::from_secs(120), Duration::from_secs(90))
+        );
+        assert_eq!(
+            adaptive_timeouts_for_request("meta-llama/llama-3.1-8b-instruct", false),
+            (Duration::from_secs(60), Duration::from_secs(45))
+        );
     }
 }

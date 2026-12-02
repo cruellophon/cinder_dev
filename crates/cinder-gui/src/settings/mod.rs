@@ -19,7 +19,10 @@ use crate::app_state::{
 };
 use crate::backend::BackendHandle;
 use crate::icons::{draw_icon, icon_button, Icon};
-use crate::theme::{ghost_button, primary_button, secondary_button, segmented_control, CinderPalette};
+use crate::theme::{
+    ghost_button_with_icon, pill_button_with_icon, primary_button, secondary_button,
+    segmented_control, CinderPalette,
+};
 use egui::{CornerRadius, Frame, Margin, Stroke};
 use std::sync::Arc;
 
@@ -66,30 +69,11 @@ pub fn render_settings_content(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let back_lbl = if state.settings_in_hub && q.is_empty() {
-                    "← Back to Chat"
+                    "Back to Chat"
                 } else {
-                    "← Control Hub"
+                    "Control Hub"
                 };
-                if ui
-                    .scope(|ui| {
-                        let vis = &mut ui.style_mut().visuals;
-                        vis.widgets.inactive.weak_bg_fill = p.bg_elev;
-                        vis.widgets.inactive.bg_fill = p.bg_elev;
-                        vis.widgets.inactive.bg_stroke = Stroke::NONE;
-                        vis.widgets.hovered.weak_bg_fill = p.bg_card;
-                        vis.widgets.hovered.bg_fill = p.bg_card;
-                        vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
-                        ui.style_mut().spacing.button_padding = egui::vec2(12.0, 6.0);
-                        ui.add(
-                            egui::Button::new(egui::RichText::new(back_lbl).small().color(p.text))
-                                .fill(p.bg_elev)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(CornerRadius::same(16)),
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
+                if pill_button_with_icon(ui, p, Icon::ArrowLeft, back_lbl, false).clicked() {
                     if !q.is_empty() {
                         state.settings_search.clear();
                         state.settings_in_hub = true;
@@ -270,18 +254,21 @@ pub fn render_settings_content(
                                             |ui| {
                                                 let lbl = if snap.unread_inbox_count > 0 {
                                                     format!(
-                                                        "Automations & Inbox ({}) →",
+                                                        "Automations & Inbox ({})",
                                                         snap.unread_inbox_count
                                                     )
                                                 } else {
-                                                    "Automations & Inbox →".to_string()
+                                                    "Automations & Inbox".to_string()
                                                 };
-                                                if ghost_button(
+                                                if ghost_button_with_icon(
                                                     ui,
                                                     p,
                                                     egui::RichText::new(lbl)
                                                         .small()
                                                         .color(p.accent_hot),
+                                                    Icon::ArrowRight,
+                                                    p.accent_hot,
+                                                    true,
                                                 )
                                                 .clicked()
                                                 {

@@ -395,6 +395,120 @@ pub(super) fn render_agent_section(
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
+                fixed_label_col(ui, 128.0, "Research Sub-Agent", p.text);
+                let cur_research_lbl = if orch.research_model_id.trim().is_empty()
+                    || orch.research_model_id.eq_ignore_ascii_case("auto")
+                {
+                    "Auto (Best Research Model)".to_string()
+                } else {
+                    crate::app_state::resolve_model_display_name(snap, &orch.research_model_id)
+                };
+                egui::ComboBox::from_id_salt("settings_orch_research")
+                    .selected_text(cur_research_lbl)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                orch.research_model_id.trim().is_empty()
+                                    || orch.research_model_id.eq_ignore_ascii_case("auto"),
+                                "Auto (Best Research Model)",
+                            )
+                            .clicked()
+                        {
+                            orch.research_model_id.clear();
+                            orch_changed = true;
+                        }
+                        for m in &models {
+                            let lbl = format!("[{}] {}", m.provider_label, m.display_name);
+                            if ui
+                                .selectable_label(orch.research_model_id == m.id, lbl)
+                                .clicked()
+                            {
+                                orch.research_model_id = m.id.clone();
+                                orch_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                fixed_label_col(ui, 128.0, "Expert Sub-Agent", p.text);
+                let cur_expert_lbl = if orch.expert_model_id.trim().is_empty()
+                    || orch.expert_model_id.eq_ignore_ascii_case("auto")
+                {
+                    "Auto (Best Expert Model)".to_string()
+                } else {
+                    crate::app_state::resolve_model_display_name(snap, &orch.expert_model_id)
+                };
+                egui::ComboBox::from_id_salt("settings_orch_expert")
+                    .selected_text(cur_expert_lbl)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                orch.expert_model_id.trim().is_empty()
+                                    || orch.expert_model_id.eq_ignore_ascii_case("auto"),
+                                "Auto (Best Expert Model)",
+                            )
+                            .clicked()
+                        {
+                            orch.expert_model_id.clear();
+                            orch_changed = true;
+                        }
+                        for m in &models {
+                            let lbl = format!("[{}] {}", m.provider_label, m.display_name);
+                            if ui
+                                .selectable_label(orch.expert_model_id == m.id, lbl)
+                                .clicked()
+                            {
+                                orch.expert_model_id = m.id.clone();
+                                orch_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                fixed_label_col(ui, 128.0, "Outsource Target", p.text);
+                let cur_outsource_lbl = if orch.outsource_model_id.trim().is_empty()
+                    || orch.outsource_model_id.eq_ignore_ascii_case("auto")
+                {
+                    "Auto (Tier-Matched Cloud)".to_string()
+                } else {
+                    crate::app_state::resolve_model_display_name(snap, &orch.outsource_model_id)
+                };
+                egui::ComboBox::from_id_salt("settings_orch_outsource")
+                    .selected_text(cur_outsource_lbl)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                orch.outsource_model_id.trim().is_empty()
+                                    || orch.outsource_model_id.eq_ignore_ascii_case("auto"),
+                                "Auto (Tier-Matched Cloud)",
+                            )
+                            .clicked()
+                        {
+                            orch.outsource_model_id.clear();
+                            orch_changed = true;
+                        }
+                        for m in models.iter().filter(|m| !m.id.starts_with("local::")) {
+                            let lbl = format!("[{}] {}", m.provider_label, m.display_name);
+                            if ui
+                                .selectable_label(orch.outsource_model_id == m.id, lbl)
+                                .clicked()
+                            {
+                                orch.outsource_model_id = m.id.clone();
+                                orch_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
                 fixed_label_col(ui, 128.0, "Max Auto Steps", p.text);
                 if ui
                     .add(

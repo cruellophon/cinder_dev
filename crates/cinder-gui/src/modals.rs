@@ -6,7 +6,8 @@ use crate::chat::format_session_markdown;
 use crate::icons::{draw_icon, Icon};
 use crate::theme::{
     badge, copy_to_clipboard, danger_button, ghost_button, input_frame, primary_button,
-    secondary_button, segmented_control, CinderPalette,
+    primary_button_with_icon, secondary_button, secondary_button_with_icon, segmented_control,
+    CinderPalette,
 };
 use egui::{CornerRadius, Frame, Margin, Stroke};
 use std::sync::Arc;
@@ -1057,6 +1058,62 @@ fn render_prompt_modal(
                 state.prompt_modal = PromptModal::None;
             }
         }
+        PromptModal::ConfirmCloseDirtyTab { tab_idx, rel_path } => {
+            let mut open = true;
+            let mut done = false;
+            let fname = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+            egui::Window::new("Unsaved Changes")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "'{fname}' has unsaved changes. Save before closing?"
+                        ))
+                        .color(p.text),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if primary_button(ui, p, "Save & Close").clicked() {
+                            if tab_idx < state.editor_tabs.len() {
+                                let tab = state.editor_tabs.remove(tab_idx);
+                                if tab.abs_path.as_os_str().is_empty() {
+                                    let suggested =
+                                        tab.rel_path.rsplit('/').next().unwrap_or("snippet.txt");
+                                    backend.save_text_as(suggested.to_string(), tab.content);
+                                } else {
+                                    backend.save_workspace_file(tab.rel_path.clone(), tab.content);
+                                }
+                                if state.active_tab_path.as_deref() == Some(&tab.rel_path) {
+                                    state.active_tab_path =
+                                        state.editor_tabs.last().map(|t| t.rel_path.clone());
+                                }
+                            }
+                            done = true;
+                        }
+                        if danger_button(ui, p, "Discard").clicked() {
+                            if tab_idx < state.editor_tabs.len() {
+                                let removed = state.editor_tabs.remove(tab_idx);
+                                if state.active_tab_path.as_deref() == Some(&removed.rel_path) {
+                                    state.active_tab_path =
+                                        state.editor_tabs.last().map(|t| t.rel_path.clone());
+                                }
+                            }
+                            done = true;
+                        }
+                        if secondary_button(ui, p, "Cancel").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+            if done || !open {
+                state.prompt_modal = PromptModal::None;
+            }
+        }
     }
 }
 
@@ -1239,12 +1296,17 @@ fn render_onboarding_wizard(
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
-                    if step > 0 && secondary_button(ui, p, "← Back").clicked() {
+                    if step > 0
+                        && secondary_button_with_icon(ui, p, "Back", Icon::ArrowLeft, false)
+                            .clicked()
+                    {
                         state.onboarding_step = step.saturating_sub(1);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if step < 2 {
-                            if primary_button(ui, p, "Next →").clicked() {
+                            if primary_button_with_icon(ui, p, "Next", Icon::ArrowRight, true)
+                                .clicked()
+                            {
                                 state.onboarding_step = step + 1;
                             }
                         } else if primary_button(ui, p, "Finish Setup").clicked() {

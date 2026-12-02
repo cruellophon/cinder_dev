@@ -6,11 +6,12 @@ use crate::app_state::{
 use crate::backend::BackendHandle;
 use crate::icons::{draw_icon, icon_button, Icon};
 use crate::theme::{
-    copy_to_clipboard, ghost_button, input_frame, secondary_button, segmented_control,
-    send_glow_button, CinderPalette,
+    badge, copy_to_clipboard, danger_button, ghost_button, ghost_button_with_icon, input_frame,
+    secondary_button, segmented_control, send_glow_button, CinderPalette,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
 use harness_store::AgentMode;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 
@@ -41,6 +42,7 @@ pub(super) fn render_composer(
     // Subtle ember glow halo painted behind composer when focused
     let glow_idx = ui.painter().add(egui::Shape::Noop);
     let mut mode_model_trigger_rect: Option<egui::Rect> = None;
+    let mut ctx_monitor_trigger_rect: Option<egui::Rect> = None;
     let models = state.selectable_models(true);
     let active_id = if sess.mode == AgentMode::Orchestrator {
         snap.settings.orchestrator.planner_model_id.clone()
@@ -302,12 +304,73 @@ pub(super) fn render_composer(
             // Borderless multiline prompt input:
             // - Bare Enter sends (or is suppressed when empty)
             // - Shift+Enter inserts a newline cleanly at the cursor
+            // - ArrowUp / ArrowDown walks per-session prompt history on single-line drafts
+            if state.composer_focused
+                && !state.show_model_popover
+                && !state.show_token_monitor
+                && !state.show_cmd_palette
+                && !state.prompt_text.contains('\n')
+            {
+                let user_prompts: Vec<&str> = sess
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user" && !m.content.trim().is_empty())
+                    .map(|m| m.content.as_str())
+                    .collect();
+                if !user_prompts.is_empty() {
+                    let (hist_up, hist_dn) = ctx.input_mut(|i| {
+                        (
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                        )
+                    });
+                    if hist_up {
+                        match state.prompt_history_idx {
+                            None => {
+                                state.prompt_history_stashed = state.prompt_text.clone();
+                                let last_i = user_prompts.len() - 1;
+                                state.prompt_history_idx = Some(last_i);
+                                state.prompt_text = user_prompts[last_i].to_string();
+                            }
+                            Some(cur) if cur > 0 => {
+                                let prev = cur - 1;
+                                state.prompt_history_idx = Some(prev);
+                                state.prompt_text = user_prompts[prev].to_string();
+                            }
+                            _ => {}
+                        }
+                    } else if hist_dn {
+                        if let Some(cur) = state.prompt_history_idx {
+                            if cur + 1 < user_prompts.len() {
+                                let next = cur + 1;
+                                state.prompt_history_idx = Some(next);
+                                state.prompt_text = user_prompts[next].to_string();
+                            } else {
+                                state.prompt_history_idx = None;
+                                state.prompt_text =
+                                    std::mem::take(&mut state.prompt_history_stashed);
+                            }
+                        }
+                    }
+                }
+            }
+
             let is_busy_now = state.is_busy();
             let can_send_now = !state.prompt_text.trim().is_empty()
                 || (!is_busy_now
                     && (!state.attached_files.is_empty() || !state.attached_media.is_empty()));
+            // Note: in egui, `consume_key(Modifiers::NONE, Key::Enter)` uses `matches_logically`,
+            // which ignores `shift` when the pattern has `shift == false` — so it would steal
+            // `Shift+Enter` before `TextEdit::return_key(SHIFT+Enter)` sees it. Guard explicitly
+            // on `!modifiers.any()` so only bare Enter submits and Shift+Enter inserts a newline.
             let bare_enter = state.composer_focused
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                && ctx.input_mut(|i| {
+                    if !i.modifiers.any() {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    } else {
+                        false
+                    }
+                });
             let send_pressed = bare_enter && can_send_now;
             let hint_msg = if is_busy_now {
                 "Queue a steering note for the next step (Enter)..."
@@ -338,21 +401,15 @@ pub(super) fn render_composer(
                     ui.close_menu();
                 }
                 if ui.button("Paste from Clipboard").clicked() {
-                    let pasted_txt = arboard::Clipboard::new()
-                        .and_then(|mut c| c.get_text())
-                        .ok()
-                        .filter(|t| !t.is_empty());
-                    if let Some(txt) = pasted_txt {
-                        state.prompt_text.push_str(&txt);
-                    } else if !state.attach_clipboard_image() {
-                        state.set_toast("Clipboard does not contain text or an image.", true);
-                    }
+                    let ws_root = snap.settings.active_workspace_path.trim();
+                    let ws_opt = (!ws_root.is_empty()).then(|| std::path::PathBuf::from(ws_root));
+                    backend.ingest_clipboard_for_chat(ws_opt, true, true);
                     ui.close_menu();
                 }
                 if ui.button("Paste Screenshot / File (Ctrl+V)").clicked() {
-                    if !state.attach_clipboard_image() {
-                        state.set_toast("No image or file found on clipboard.", true);
-                    }
+                    let ws_root = snap.settings.active_workspace_path.trim();
+                    let ws_opt = (!ws_root.is_empty()).then(|| std::path::PathBuf::from(ws_root));
+                    backend.ingest_clipboard_for_chat(ws_opt, false, true);
                     ui.close_menu();
                 }
                 if ui.button("Attach Files or Pictures...").clicked() {
@@ -385,9 +442,10 @@ pub(super) fn render_composer(
                     // `+` Attach Files / Pictures menu
                     ui.menu_button("+", |ui| {
                         if ui.button("Paste Screenshot / File (Ctrl+V)").clicked() {
-                            if !state.attach_clipboard_image() {
-                                state.set_toast("No image or file found on clipboard.", true);
-                            }
+                            let ws_root = snap.settings.active_workspace_path.trim();
+                            let ws_opt =
+                                (!ws_root.is_empty()).then(|| std::path::PathBuf::from(ws_root));
+                            backend.ingest_clipboard_for_chat(ws_opt, false, true);
                             ui.close_menu();
                         }
                         if ui.button("Upload Picture / File from PC...").clicked() {
@@ -598,7 +656,7 @@ pub(super) fn render_composer(
                         });
                     }
 
-                    if !sess.messages.is_empty() && ui.available_width() >= 90.0 {
+                    if ui.available_width() >= 90.0 {
                         let ctx_limit = if active_id.starts_with("local::") {
                             snap.settings.local_ctx_size as usize
                         } else {
@@ -625,7 +683,7 @@ pub(super) fn render_composer(
                             p.muted
                         };
                         let tip = format!(
-                            "Estimated context window: ~{} / {} tokens ({:.0}%)\nSystem: {} · Rules: {} · Memory: {}\nChat: {} · Tools: {}\nClick to compact older messages (/compact)",
+                            "Estimated next-turn context: ~{} / {} tokens ({:.0}%)\nSystem: {} · Rules: {} · Memory: {}\nWire Chat: {} · Active Tools: {}\nClick to open Token & Context Monitor",
                             budget.total_tokens,
                             budget.limit_tokens,
                             pct_num,
@@ -635,22 +693,23 @@ pub(super) fn render_composer(
                             budget.chat_tokens,
                             budget.tool_tokens,
                         );
-                        if ghost_button(
+                        let ctx_resp = ghost_button(
                             ui,
                             p,
                             egui::RichText::new(format!("{pct_num:.0}% ctx"))
                                 .size(11.0)
-                                .color(ctx_col),
+                                .color(if state.show_token_monitor {
+                                    p.accent_hot
+                                } else {
+                                    ctx_col
+                                }),
                         )
-                        .on_hover_text(tip)
-                        .clicked()
-                            && !is_gen
-                        {
-                            if sess.messages.len() <= 5 {
-                                state.set_toast("Conversation is already compact.", false);
-                            } else {
-                                backend.compact_context(sess.id.clone());
-                            }
+                        .on_hover_text(tip);
+                        ctx_monitor_trigger_rect = Some(ctx_resp.rect);
+                        if ctx_resp.clicked() {
+                            let next = !state.show_token_monitor;
+                            state.close_transient_popovers();
+                            state.show_token_monitor = next;
                         }
                     }
                 });
@@ -886,12 +945,15 @@ pub(super) fn render_composer(
                                     .strong()
                                     .color(p.text),
                                 );
-                                if ghost_button(
+                                if ghost_button_with_icon(
                                     ui,
                                     p,
-                                    egui::RichText::new("Manage →")
+                                    egui::RichText::new("Manage")
                                         .small()
                                         .color(p.accent_hot),
+                                    Icon::ArrowRight,
+                                    p.accent_hot,
+                                    true,
                                 )
                                 .on_hover_text(
                                     "Manage API keys, local GGUF vault, aliases, and Hugging Face downloads",
@@ -1011,15 +1073,149 @@ pub(super) fn render_composer(
                                 ui.add_space(5.0);
                             }
 
+                            let fav_set: Vec<&str> = snap
+                                .settings
+                                .favorite_models
+                                .iter()
+                                .map(|s| s.as_str())
+                                .collect();
+                            let is_fav_id = |id: &str| {
+                                fav_set.iter().any(|f| f.eq_ignore_ascii_case(id))
+                            };
+                            let mut fav_filtered: Vec<&SelectableModel> = Vec::new();
+                            let mut non_fav_filtered: Vec<&SelectableModel> = Vec::new();
+                            for &m in &filtered {
+                                if is_fav_id(&m.id) {
+                                    fav_filtered.push(m);
+                                } else {
+                                    non_fav_filtered.push(m);
+                                }
+                            }
+                            let ordered_models: Vec<&SelectableModel> = fav_filtered
+                                .iter()
+                                .copied()
+                                .chain(non_fav_filtered.iter().copied())
+                                .collect();
+
+                            if ordered_models.is_empty()
+                                || state.model_picker_idx >= ordered_models.len()
+                            {
+                                state.model_picker_idx = 0;
+                            }
+
+                            let (kbd_up, kbd_dn, kbd_enter, kbd_mode_prev, kbd_mode_next) =
+                                ctx.input_mut(|i| {
+                                    (
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                                        i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft),
+                                        i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight),
+                                    )
+                                });
+                            if kbd_mode_prev || kbd_mode_next {
+                                let modes = [
+                                    AgentMode::Auto,
+                                    AgentMode::Chat,
+                                    AgentMode::Plan,
+                                    AgentMode::Agent,
+                                    AgentMode::Orchestrator,
+                                    AgentMode::Compare,
+                                ];
+                                let cur_m = modes
+                                    .iter()
+                                    .position(|&m| m == sess.mode)
+                                    .unwrap_or(state.mode_picker_idx % modes.len());
+                                let next_m = if kbd_mode_next {
+                                    (cur_m + 1) % modes.len()
+                                } else if cur_m == 0 {
+                                    modes.len() - 1
+                                } else {
+                                    cur_m - 1
+                                };
+                                state.mode_picker_idx = next_m;
+                                backend.set_session_mode(sess.id.clone(), modes[next_m]);
+                            }
+                            if !ordered_models.is_empty() {
+                                if kbd_dn {
+                                    state.model_picker_idx =
+                                        (state.model_picker_idx + 1) % ordered_models.len();
+                                }
+                                if kbd_up {
+                                    state.model_picker_idx = if state.model_picker_idx == 0 {
+                                        ordered_models.len() - 1
+                                    } else {
+                                        state.model_picker_idx - 1
+                                    };
+                                }
+                                if kbd_enter {
+                                    let chosen = ordered_models[state.model_picker_idx].id.clone();
+                                    if sess.mode == AgentMode::Orchestrator {
+                                        let mut o = snap.settings.orchestrator.clone();
+                                        o.planner_model_id = chosen;
+                                        backend.save_ui_and_orch(None, Some(o));
+                                    } else {
+                                        backend.update_settings(move |s| {
+                                            s.active_model_id = chosen;
+                                        });
+                                    }
+                                    state.show_model_popover = false;
+                                }
+                            }
+
                             let list_max_h = (bottom_y - screen.top() - 280.0).clamp(150.0, 260.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("unified_model_menu_scroll")
                                 .max_height(list_max_h)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    for m in &filtered {
-                                        if model_picker_row(ui, p, m, m.id == active_id).clicked()
-                                        {
+                                    let fav_count = fav_filtered.len();
+                                    if !fav_filtered.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("★ Favorites (Ctrl+Shift+M to cycle)")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(p.amber),
+                                        );
+                                    }
+                                    for (render_idx, m) in ordered_models.iter().enumerate() {
+                                        if render_idx == fav_count && !fav_filtered.is_empty() {
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                egui::RichText::new("All Models")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                        let is_cur_row = m.id == active_id
+                                            || render_idx == state.model_picker_idx;
+                                        let is_fav = is_fav_id(&m.id);
+                                        let mut pick_clicked = false;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let star_rt = egui::RichText::new(if is_fav {
+                                                "★"
+                                            } else {
+                                                "☆"
+                                            })
+                                            .size(13.0)
+                                            .color(if is_fav { p.amber } else { p.muted });
+                                            if ghost_button(ui, p, star_rt)
+                                                .on_hover_text(if is_fav {
+                                                    "Remove from Favorite Models"
+                                                } else {
+                                                    "Pin to ★ Favorites (Ctrl+Shift+M)"
+                                                })
+                                                .clicked()
+                                            {
+                                                backend.toggle_favorite_model(m.id.clone());
+                                            }
+                                            if model_picker_row(ui, p, m, is_cur_row).clicked() {
+                                                pick_clicked = true;
+                                            }
+                                        });
+                                        if pick_clicked {
                                             let chosen = m.id.clone();
                                             if sess.mode == AgentMode::Orchestrator {
                                                 let mut o = snap.settings.orchestrator.clone();
@@ -1033,7 +1229,7 @@ pub(super) fn render_composer(
                                             state.show_model_popover = false;
                                         }
                                     }
-                                    if filtered.is_empty() {
+                                    if ordered_models.is_empty() {
                                         ui.add_space(8.0);
                                         ui.label(
                                             egui::RichText::new("No matching active models.")
@@ -1058,6 +1254,501 @@ pub(super) fn render_composer(
         } else {
             state.show_model_popover = false;
         }
+    }
+
+    if state.show_token_monitor && !state.show_settings_modal {
+        render_token_monitor_popover(
+            ctx,
+            state,
+            backend,
+            snap,
+            sess,
+            p,
+            &active_id,
+            inner_res.response.rect,
+            ctx_monitor_trigger_rect,
+        );
+    }
+}
+
+fn fmt_compact_tok(tok: u64) -> String {
+    if tok >= 1_000_000 {
+        format!("{:.1}M", tok as f64 / 1_000_000.0)
+    } else if tok >= 1_000 {
+        format!("{:.1}k", tok as f64 / 1_000.0)
+    } else {
+        tok.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_token_monitor_popover(
+    ctx: &egui::Context,
+    state: &mut GuiState,
+    backend: &Arc<BackendHandle>,
+    snap: &crate::backend::UiSnapshot,
+    sess: &harness_store::Session,
+    p: &CinderPalette,
+    active_id: &str,
+    composer_rect: egui::Rect,
+    trigger_rect: Option<egui::Rect>,
+) {
+    let active_label = resolve_model_display_name(snap, active_id);
+    let screen = ctx.screen_rect();
+    let pop_w = 360.0_f32.min((screen.width() - 28.0).max(260.0));
+    let anchor_right = trigger_rect
+        .map(|r| r.right())
+        .unwrap_or(composer_rect.right());
+    let left_x = (anchor_right - pop_w)
+        .clamp(screen.left() + 14.0, (screen.right() - pop_w - 14.0).max(screen.left() + 14.0));
+    let bottom_y = (composer_rect.top() - 12.0)
+        .min(screen.bottom() - 36.0)
+        .max(screen.top() + 260.0);
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.show_token_monitor = false;
+    }
+
+    let ctx_limit = if active_id.starts_with("local::") {
+        snap.settings.local_ctx_size as usize
+    } else {
+        snap.cloud_catalog
+            .iter()
+            .chain(snap.custom_models.iter())
+            .find(|m| m.id == active_id)
+            .map(|m| m.context_window as usize)
+            .unwrap_or(128_000)
+    };
+    let mem_chars = snap.memory.user_chars + snap.memory.workspace_chars;
+    let budget = harness_core::estimate_session_context_budget(
+        sess,
+        &snap.workspace_rules,
+        mem_chars,
+        ctx_limit,
+    );
+    let pct_num = (budget.pct * 100.0).min(999.0);
+    let is_gen = state.is_busy();
+
+    let mut sess_prompt_tok = 0u64;
+    let mut sess_comp_tok = 0u64;
+    let mut per_model: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    for m in &sess.messages {
+        let pt = m.prompt_tokens.unwrap_or(0);
+        let ct = m.completion_tokens.unwrap_or(0);
+        sess_prompt_tok += pt;
+        sess_comp_tok += ct;
+        if m.role == "assistant" && (pt + ct > 0) {
+            let mid = m.model_id.clone().unwrap_or_else(|| "Assistant".into());
+            let entry = per_model.entry(mid).or_insert((0, 0));
+            entry.0 += pt + ct;
+            entry.1 += 1;
+        }
+    }
+    if is_gen && snap.live_activity.session_id.as_deref() == Some(&sess.id) {
+        sess_prompt_tok += snap.live_activity.live_prompt_tokens;
+        sess_comp_tok += snap.live_activity.live_completion_tokens;
+    }
+    let mut model_rows: Vec<(String, u64, usize)> = per_model
+        .into_iter()
+        .map(|(mid, (tok, turns))| (mid, tok, turns))
+        .collect();
+    model_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let area_resp = egui::Area::new(egui::Id::new("cinder_token_monitor_popover"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(egui::pos2(left_x, bottom_y))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(p.bg_elev)
+                .stroke(Stroke::new(1.0_f32, p.border_strong))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 28.0);
+
+                    // Header
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Token & Context Monitor")
+                                .strong()
+                                .color(p.text),
+                        );
+                        badge(ui, &active_label, p.accent_hot, p.bg_card);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, p, Icon::Close, false, "Close").clicked() {
+                                state.show_token_monitor = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Context Window Section
+                    let pct_col = if pct_num >= 85.0 {
+                        p.red
+                    } else if pct_num >= 60.0 {
+                        p.amber
+                    } else {
+                        p.green
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Context Window").small().strong().color(p.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "~{} / {} tok ({:.0}%)",
+                                    fmt_compact_tok(budget.total_tokens as u64),
+                                    fmt_compact_tok(budget.limit_tokens as u64),
+                                    pct_num
+                                ))
+                                .small()
+                                .color(pct_col),
+                            );
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ui.add(egui::ProgressBar::new(budget.pct.clamp(0.0, 1.0)));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Sys {} · Rules {} · Mem {} · Wire Chat {} · Tools {}",
+                            fmt_compact_tok(budget.system_tokens as u64),
+                            fmt_compact_tok(budget.rules_tokens as u64),
+                            fmt_compact_tok(budget.memory_tokens as u64),
+                            fmt_compact_tok(budget.chat_tokens as u64),
+                            fmt_compact_tok(budget.tool_tokens as u64),
+                        ))
+                        .small()
+                        .color(p.muted),
+                    );
+                    if budget.archived_tool_tokens > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Archived tool logs: ~{} tok (stored locally, off-wire)",
+                                fmt_compact_tok(budget.archived_tool_tokens as u64)
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                    }
+                    if active_id.starts_with("local::") && budget.pct >= 0.70 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "High local context fill slows prefill; Cinder auto-compacts before overflowing.",
+                            )
+                            .small()
+                            .color(p.amber),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let can_compact = !is_gen && sess.messages.len() >= 2;
+                        if ui
+                            .add_enabled(can_compact, egui::Button::new("Compact Context (LLM)"))
+                            .clicked()
+                        {
+                            backend.compact_context(sess.id.clone());
+                        }
+                        if secondary_button(ui, p, "New Clean Chat").clicked() {
+                            if sess.workspace_path.trim().is_empty() {
+                                backend.create_standalone_session(None);
+                            } else {
+                                backend.create_session(None, Some(sess.workspace_path.clone()));
+                            }
+                            state.show_token_monitor = false;
+                        }
+                        if !sess.messages.is_empty() && secondary_button(ui, p, "Export .md").clicked() {
+                            backend.export_session_markdown(sess.id.clone());
+                            state.show_token_monitor = false;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Session Token Ledger + Spend Estimate Section
+                    let est_cost =
+                        crate::backend::estimate_session_cost_usd(sess, &snap.cloud_catalog);
+                    let spend_warn_lim = snap.settings.session_spend_warn_usd;
+                    let over_budget = spend_warn_lim.is_some_and(|lim| est_cost >= lim);
+                    let spend_str = if est_cost <= 0.00001 {
+                        "$0.00 (local/free)".to_string()
+                    } else if est_cost < 0.01 {
+                        format!("${est_cost:.4}")
+                    } else {
+                        format!("${est_cost:.2}")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Session Token Ledger")
+                                .small()
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} total",
+                                    fmt_compact_tok(sess_prompt_tok + sess_comp_tok)
+                                ))
+                                .small()
+                                .color(p.text),
+                            );
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Prompt: {} · Output: {}{}",
+                                fmt_compact_tok(sess_prompt_tok),
+                                fmt_compact_tok(sess_comp_tok),
+                                if is_gen && snap.live_activity.live_tokens_per_sec > 0.1 {
+                                    format!(" · {:.1} tok/s", snap.live_activity.live_tokens_per_sec)
+                                } else {
+                                    String::new()
+                                }
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Spend: {spend_str}"))
+                                    .small()
+                                    .color(if over_budget { p.amber } else { p.muted }),
+                            );
+                        });
+                    });
+                    if over_budget {
+                        if let Some(lim) = spend_warn_lim {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Soft spend warning: ${est_cost:.2} >= ${lim:.2} threshold"
+                                ))
+                                .small()
+                                .strong()
+                                .color(p.amber),
+                            );
+                        }
+                    }
+                    if let Some(cap) = snap.settings.hard_budget_cap_usd {
+                        let hit = est_cost >= cap;
+                        ui.label(
+                            egui::RichText::new(if hit {
+                                format!("Hard spend cap reached: ${est_cost:.2} / ${cap:.2} (paid calls paused)")
+                            } else {
+                                format!("Hard spend cap: ${est_cost:.2} / ${cap:.2}")
+                            })
+                            .small()
+                            .color(if hit { p.red } else { p.muted }),
+                        );
+                    }
+                    if let Some(tok_cap) = snap.settings.session_token_budget {
+                        let total_tok = sess_prompt_tok + sess_comp_tok;
+                        let hit = total_tok >= tok_cap;
+                        ui.label(
+                            egui::RichText::new(if hit {
+                                format!(
+                                    "Token budget reached: {} / {} (auto-outsource paused)",
+                                    fmt_compact_tok(total_tok),
+                                    fmt_compact_tok(tok_cap)
+                                )
+                            } else {
+                                format!(
+                                    "Token budget: {} / {}",
+                                    fmt_compact_tok(total_tok),
+                                    fmt_compact_tok(tok_cap)
+                                )
+                            })
+                            .small()
+                            .color(if hit { p.amber } else { p.muted }),
+                        );
+                    }
+                    if snap.settings.outsource_free_only {
+                        ui.label(
+                            egui::RichText::new("Outsourcing: Free / local models only")
+                                .small()
+                                .color(p.muted),
+                        );
+                    }
+                    for (mid, tok, turns) in model_rows.iter().take(4) {
+                        let m_lbl = resolve_model_display_name(snap, mid);
+                        let t_word = if *turns == 1 { "turn" } else { "turns" };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "• {m_lbl} — {} tok ({turns} {t_word})",
+                                fmt_compact_tok(*tok)
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Live GPU & VRAM Section
+                    let gpu = snap.hardware.gpus.first();
+                    let vram_used = gpu.map(|g| g.vram_used_mb).unwrap_or(0);
+                    let vram_tot = gpu.map(|g| g.vram_total_mb).unwrap_or(0).max(1);
+                    let util_str = gpu
+                        .and_then(|g| g.utilization_pct)
+                        .map(|u| format!(" · {u}% GPU"))
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(gpu.map(|g| g.name.as_str()).unwrap_or("GPU VRAM"))
+                                .small()
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.1}/{:.1} GB{util_str}",
+                                    vram_used as f32 / 1024.0,
+                                    vram_tot as f32 / 1024.0
+                                ))
+                                .small()
+                                .color(p.muted),
+                            );
+                        });
+                    });
+                    ui.add(egui::ProgressBar::new(vram_used as f32 / vram_tot as f32));
+                    if !snap.vram_history.is_empty() {
+                        ui.add_space(4.0);
+                        let (spark_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width().max(120.0), 34.0),
+                            egui::Sense::hover(),
+                        );
+                        if ui.is_rect_visible(spark_rect) {
+                            let painter = ui.painter();
+                            painter.rect_filled(spark_rect, CornerRadius::same(4), p.bg_card);
+                            painter.rect_stroke(
+                                spark_rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0_f32, p.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let samples = &snap.vram_history;
+                            let n = samples.len();
+                            let denom = vram_tot.max(1) as f32;
+                            let pad = 3.0_f32;
+                            let w = (spark_rect.width() - pad * 2.0).max(1.0);
+                            let h = (spark_rect.height() - pad * 2.0).max(1.0);
+                            let mut pts: Vec<egui::Pos2> = Vec::with_capacity(n.max(2));
+                            if n == 1 {
+                                let frac = (samples[0] as f32 / denom).clamp(0.0, 1.0);
+                                let y = spark_rect.bottom() - pad - frac * h;
+                                pts.push(egui::pos2(spark_rect.left() + pad, y));
+                                pts.push(egui::pos2(spark_rect.right() - pad, y));
+                            } else {
+                                for (idx, &mb) in samples.iter().enumerate() {
+                                    let t = idx as f32 / (n - 1) as f32;
+                                    let frac = (mb as f32 / denom).clamp(0.0, 1.0);
+                                    pts.push(egui::pos2(
+                                        spark_rect.left() + pad + t * w,
+                                        spark_rect.bottom() - pad - frac * h,
+                                    ));
+                                }
+                            }
+                            if pts.len() >= 2 {
+                                let fill_col = Color32::from_rgba_unmultiplied(
+                                    p.accent.r(),
+                                    p.accent.g(),
+                                    p.accent.b(),
+                                    32,
+                                );
+                                let bottom_y = spark_rect.bottom() - pad;
+                                for win in pts.windows(2) {
+                                    let a = win[0];
+                                    let b = win[1];
+                                    painter.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            a,
+                                            b,
+                                            egui::pos2(b.x, bottom_y),
+                                            egui::pos2(a.x, bottom_y),
+                                        ],
+                                        fill_col,
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                painter.add(egui::Shape::line(
+                                    pts,
+                                    Stroke::new(1.5_f32, p.accent),
+                                ));
+                            }
+                        }
+                        let min_gb = snap.vram_history.iter().copied().min().unwrap_or(0) as f32
+                            / 1024.0;
+                        let max_gb = snap.vram_history.iter().copied().max().unwrap_or(0) as f32
+                            / 1024.0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "VRAM trend ({} samples): min {min_gb:.1} · now {:.1} · max {max_gb:.1} GB",
+                                snap.vram_history.len(),
+                                vram_used as f32 / 1024.0,
+                            ))
+                            .size(10.0)
+                            .color(p.muted),
+                        );
+                    }
+                    ui.add_space(3.0);
+                    if snap.server_status.running {
+                        ui.horizontal(|ui| {
+                            let mname = snap
+                                .server_status
+                                .model_name
+                                .as_deref()
+                                .unwrap_or("Local Model");
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{mname} · {}k ctx · {}",
+                                    snap.settings.local_ctx_size / 1024,
+                                    snap.settings.local_kv_cache_type
+                                ))
+                                .small()
+                                .color(p.accent_hot),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if danger_button(ui, p, "Quench").clicked() {
+                                    backend.stop_all_local_models();
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Local engine cold · Configured {}k ctx · {}",
+                                snap.settings.local_ctx_size / 1024,
+                                snap.settings.local_kv_cache_type
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                    }
+                });
+        });
+
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.primary_pressed()
+            && i.pointer
+                .interact_pos()
+                .map(|pos| {
+                    !area_resp.response.rect.contains(pos)
+                        && !trigger_rect.is_some_and(|tr| tr.contains(pos))
+                })
+                .unwrap_or(false)
+    });
+    if clicked_outside {
+        state.show_token_monitor = false;
     }
 }
 

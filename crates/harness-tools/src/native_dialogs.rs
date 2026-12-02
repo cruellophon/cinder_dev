@@ -73,41 +73,18 @@ pub mod win32 {
 
     #[link(name = "user32")]
     extern "system" {
-        fn GetForegroundWindow() -> isize;
-        fn EnumWindows(lpEnumFunc: extern "system" fn(isize, isize) -> i32, lParam: isize) -> i32;
-        fn IsWindowVisible(hwnd: isize) -> i32;
-        fn GetWindowTextW(hwnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;
-        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
     }
 
-    extern "system" fn enum_find_cinder(hwnd: isize, lparam: isize) -> i32 {
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut buf = [0u16; 128];
-            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if len > 0 {
-                let title = String::from_utf16_lossy(&buf[..len as usize]);
-                if title.contains("Cinder") {
-                    let out = &mut *(lparam as *mut isize);
-                    *out = hwnd;
-                    return 0;
-                }
-            }
-            1
-        }
-    }
+    const ASFW_ANY: u32 = u32::MAX;
 
-    fn find_owner_hwnd() -> isize {
-        let mut found: isize = 0;
+    #[inline]
+    fn allow_dialog_foreground() {
+        // Allow COM's out-of-proc/modal file dialog to take foreground without
+        // passing a cross-thread/cross-process hwndOwner (which deadlocks Win32
+        // input queues via AttachThreadInput / AppHangXProcB1).
         unsafe {
-            EnumWindows(enum_find_cinder, (&mut found as *mut isize) as isize);
-            if found != 0 {
-                let _ = SetForegroundWindow(found);
-                return found;
-            }
-            GetForegroundWindow()
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
     }
 
@@ -217,11 +194,11 @@ pub mod win32 {
 
     pub fn pick_folder(title: &str) -> anyhow::Result<Option<String>> {
         let session = create_folder_dialog(title)?;
-        let hwnd = find_owner_hwnd();
+        allow_dialog_foreground();
         unsafe {
             let show: extern "system" fn(*mut c_void, isize) -> i32 =
                 std::mem::transmute(*vtbl(session.dlg.0).add(3));
-            let hr_show = show(session.dlg.0, hwnd);
+            let hr_show = show(session.dlg.0, 0);
             if hr_show == HRESULT_CANCELLED {
                 return Ok(None);
             }
@@ -246,11 +223,11 @@ pub mod win32 {
             title,
             FOS_ALLOWMULTISELECT | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST,
         )?;
-        let hwnd = find_owner_hwnd();
+        allow_dialog_foreground();
         unsafe {
             let show: extern "system" fn(*mut c_void, isize) -> i32 =
                 std::mem::transmute(*vtbl(session.dlg.0).add(3));
-            let hr_show = show(session.dlg.0, hwnd);
+            let hr_show = show(session.dlg.0, 0);
             if hr_show == HRESULT_CANCELLED {
                 return Ok(Vec::new());
             }
@@ -354,8 +331,8 @@ pub mod win32 {
                 let _ = set_file_name(dlg.0, wide_name.as_ptr());
             }
 
-            let hwnd = find_owner_hwnd();
-            let hr_show = show(dlg.0, hwnd);
+            allow_dialog_foreground();
+            let hr_show = show(dlg.0, 0);
             if hr_show == HRESULT_CANCELLED {
                 return Ok(None);
             }
@@ -378,8 +355,32 @@ fn escape_applescript_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+static DIALOG_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct DialogLockGuard;
+
+impl DialogLockGuard {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        DIALOG_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DialogLockGuard {
+    fn drop(&mut self) {
+        DIALOG_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Open the native OS folder chooser on a dedicated STA thread (safe alongside winit/eframe).
 pub fn pick_folder(title: &str) -> anyhow::Result<Option<String>> {
+    let Some(_dialog_guard) = DialogLockGuard::try_acquire() else {
+        return Ok(None);
+    };
     #[cfg(windows)]
     {
         let title_owned = title.to_string();
@@ -418,6 +419,9 @@ pub fn pick_folder(title: &str) -> anyhow::Result<Option<String>> {
 
 /// Open the native OS multi-file chooser on a dedicated STA thread.
 pub fn pick_files(title: &str) -> anyhow::Result<Vec<String>> {
+    let Some(_dialog_guard) = DialogLockGuard::try_acquire() else {
+        return Ok(Vec::new());
+    };
     #[cfg(windows)]
     {
         let title_owned = title.to_string();
@@ -558,6 +562,9 @@ pub fn is_dangerous_executable_extension(path: &Path) -> bool {
 
 /// Open the native OS save-file dialog on a dedicated STA thread.
 pub fn pick_save_file(title: &str, suggested_name: &str) -> anyhow::Result<Option<String>> {
+    let Some(_dialog_guard) = DialogLockGuard::try_acquire() else {
+        return Ok(None);
+    };
     #[cfg(windows)]
     {
         let title_owned = title.to_string();
@@ -621,33 +628,43 @@ pub fn open_with_system_default(path: &Path) -> anyhow::Result<()> {
 
     #[cfg(windows)]
     {
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: isize,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
         let clean = strip_verbatim(path);
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                0,
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            )
-        };
-        if rc <= 32 {
-            anyhow::bail!("Windows ShellExecuteW could not open file (code {rc})");
-        }
+        std::thread::spawn(move || {
+            use std::ffi::c_void;
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
+                fn CoUninitialize();
+            }
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: isize,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            const COINIT_APARTMENTTHREADED_NO_OLE1: u32 = 0x2 | 0x4;
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED_NO_OLE1) };
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let file: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    0,
+                    op.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                );
+            }
+            if hr == 0 || hr == 1 {
+                unsafe { CoUninitialize() };
+            }
+        });
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -669,52 +686,75 @@ pub fn open_url_safely(raw_url: &str) -> anyhow::Result<()> {
     if !matches!(parsed.scheme(), "http" | "https" | "mailto") {
         anyhow::bail!("Unsupported URL scheme '{}'", parsed.scheme());
     }
-    let clean = parsed.as_str();
+    let clean = parsed.as_str().to_string();
 
     #[cfg(windows)]
     {
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: isize,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
-        let rc = unsafe {
-            ShellExecuteW(
-                0,
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            )
-        };
-        if rc <= 32 {
-            anyhow::bail!("Windows ShellExecuteW could not open URL (code {rc})");
-        }
+        std::thread::spawn(move || {
+            use std::ffi::c_void;
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: u32) -> i32;
+                fn CoUninitialize();
+            }
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: isize,
+                    lp_operation: *const u16,
+                    lp_file: *const u16,
+                    lp_parameters: *const u16,
+                    lp_directory: *const u16,
+                    n_show_cmd: i32,
+                ) -> isize;
+            }
+            const COINIT_APARTMENTTHREADED_NO_OLE1: u32 = 0x2 | 0x4;
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED_NO_OLE1) };
+            let op: Vec<u16> = "open\0".encode_utf16().collect();
+            let file: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    0,
+                    op.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                );
+            }
+            if hr == 0 || hr == 1 {
+                unsafe { CoUninitialize() };
+            }
+        });
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(clean).spawn()?;
+        std::process::Command::new("open").arg(&clean).spawn()?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(clean).spawn()?;
+        std::process::Command::new("xdg-open").arg(&clean).spawn()?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dialog_lock_guard_blocks_reentrant_dialogs_and_releases_on_drop() {
+        let g1 = super::DialogLockGuard::try_acquire();
+        assert!(g1.is_some(), "first acquisition should succeed");
+        assert!(
+            super::DialogLockGuard::try_acquire().is_none(),
+            "concurrent acquisition must be rejected while held"
+        );
+        drop(g1);
+        let g2 = super::DialogLockGuard::try_acquire();
+        assert!(g2.is_some(), "re-acquisition after drop should succeed");
+    }
+
     #[test]
     fn open_url_safely_rejects_dangerous_schemes() {
         for bad in [

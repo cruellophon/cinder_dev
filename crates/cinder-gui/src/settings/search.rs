@@ -7,8 +7,8 @@ use crate::app_state::{
 use crate::backend::{BackendHandle, UiSnapshot};
 use crate::icons::Icon;
 use crate::theme::{
-    empty_state_block, primary_button, secondary_button, segmented_control, setting_group,
-    setting_row_item, toggle_switch, CinderPalette,
+    empty_state_block, primary_button, secondary_button, secondary_button_with_icon,
+    segmented_control, setting_group, setting_row_item, toggle_switch, CinderPalette,
 };
 use harness_net::PrivacyMode;
 use harness_store::{CloudOutsourcingPolicy, FallbackPolicy};
@@ -28,38 +28,44 @@ pub(super) fn render_search_results(
 
     // Quick-jump chips for deep editors
     let mut quick_jumps: Vec<(&str, usize)> = Vec::new();
+    if matches_any(&[
+        "appearance", "theme", "color", "font", "size", "scale", "glow", "density", "width",
+        "corner", "radius", "midnight", "forest", "rose", "cyan", "nordic",
+    ]) {
+        quick_jumps.push(("Open Appearance & Visuals", 11));
+    }
     if matches_any(&["key", "api", "gemini", "anthropic", "openrouter", "openai", "provider", "alias"]) {
-        quick_jumps.push(("Open API Keys & Aliases →", 0));
+        quick_jumps.push(("Open API Keys & Aliases", 0));
     }
     if matches_any(&["vault", "gguf", "llama", "cuda", "vulkan", "gpu", "vram"]) {
-        quick_jumps.push(("Open Local Vault & Engine →", 1));
+        quick_jumps.push(("Open Local Vault & Engine", 1));
     }
     if matches_any(&["huggingface", "download", "hf"]) {
-        quick_jumps.push(("Open Hugging Face Hub →", 2));
+        quick_jumps.push(("Open Hugging Face Hub", 2));
     }
     if matches_any(&["quota", "quotas", "rate", "limit"]) {
-        quick_jumps.push(("Open Cloud Quotas →", 3));
+        quick_jumps.push(("Open Cloud Quotas", 3));
     }
     if matches_any(&["memory", "user.md", "memory.md", "recall"]) {
-        quick_jumps.push(("Open Persistent Memory →", 4));
+        quick_jumps.push(("Open Persistent Memory", 4));
     }
     if matches_any(&["skill", "skills", "rag", "index"]) {
-        quick_jumps.push(("Open Skills & RAG →", 5));
+        quick_jumps.push(("Open Skills & RAG", 5));
     }
     if matches_any(&["rule", "rules", "agents.md", "instructions"]) {
-        quick_jumps.push(("Open Workspace Rules →", 6));
+        quick_jumps.push(("Open Workspace Rules", 6));
     }
     if matches_any(&["plugin", "plugins", "dependency", "npm", "pip", "cargo"]) {
-        quick_jumps.push(("Open Plugins & Deps →", 7));
+        quick_jumps.push(("Open Plugins & Deps", 7));
     }
     if matches_any(&["mcp", "antigravity", "server"]) {
-        quick_jumps.push(("Open MCP Servers →", 8));
+        quick_jumps.push(("Open MCP Servers", 8));
     }
     if matches_any(&["automation", "automations", "schedule", "cron", "inbox", "playbook"]) {
-        quick_jumps.push(("Open Automations & Inbox →", 9));
+        quick_jumps.push(("Open Automations & Inbox", 9));
     }
     if matches_any(&["privacy", "audit", "trust", "dpapi", "security", "network"]) {
-        quick_jumps.push(("Open Privacy & Audit →", 10));
+        quick_jumps.push(("Open Privacy & Audit", 10));
     }
 
     if !quick_jumps.is_empty() {
@@ -67,7 +73,7 @@ pub(super) fn render_search_results(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             for (lbl, target) in quick_jumps {
-                if secondary_button(ui, p, lbl).clicked() {
+                if secondary_button_with_icon(ui, p, lbl, Icon::ArrowRight, true).clicked() {
                     state.settings_search.clear();
                     match target {
                         0 => state.open_models_settings(ModelsSubTab::Providers),
@@ -80,6 +86,7 @@ pub(super) fn render_search_results(
                         7 => state.open_extensions_settings(ExtensionsSubTab::Plugins),
                         8 => state.open_extensions_settings(ExtensionsSubTab::Mcp),
                         9 => state.open_settings(SettingsTab::Automations),
+                        11 => state.open_settings(SettingsTab::General),
                         _ => state.open_settings(SettingsTab::PrivacySecurity),
                     }
                 }
@@ -89,8 +96,17 @@ pub(super) fn render_search_results(
     }
 
     // Row-level interactive setting matches
-    let m_theme = matches_any(&["theme", "color", "dark", "light", "slate", "obsidian", "appearance"]);
-    let m_accent = matches_any(&["accent", "glow", "ember", "appearance", "scale", "font"]);
+    let m_theme = matches_any(&[
+        "theme", "color", "colorway", "dark", "light", "slate", "obsidian", "midnight", "forest",
+        "nordic", "appearance",
+    ]);
+    let m_font = matches_any(&[
+        "font", "size", "scale", "text", "code", "monospace", "appearance",
+    ]);
+    let m_layout = matches_any(&[
+        "glow", "ambient", "density", "spacing", "padding", "width", "corner", "radius",
+        "appearance", "chat",
+    ]);
     let m_wrap = matches_any(&["wrap", "code", "line", "appearance", "chat"]);
     let m_metrics = matches_any(&["token", "latency", "metric", "metrics", "appearance", "chat"]);
     let m_reach = matches_any(&["reachable", "model", "models", "picker"]);
@@ -112,7 +128,8 @@ pub(super) fn render_search_results(
     let m_privacy = matches_any(&["privacy", "local", "hybrid", "network", "socket", "security"]);
 
     let any_row = m_theme
-        || m_accent
+        || m_font
+        || m_layout
         || m_wrap
         || m_metrics
         || m_reach
@@ -173,14 +190,16 @@ pub(super) fn render_search_results(
                         ui,
                         p,
                         "Theme Colorway",
-                        "Switch between Slate, Obsidian, Nordic, and Paper Light.",
+                        "Switch between Slate, Obsidian, Midnight, Nordic, Forest, and Paper Light.",
                         true,
                         |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 for (k, lbl) in [
                                     ("cinder_forge", "Slate"),
                                     ("singularity_obsidian", "Obsidian"),
+                                    ("midnight_indigo", "Midnight"),
                                     ("nordic_slate", "Nordic"),
+                                    ("evergreen_dark", "Forest"),
                                     ("paper_light", "Light"),
                                 ] {
                                     let clicked = if ui_cfg.theme == k {
@@ -197,17 +216,20 @@ pub(super) fn render_search_results(
                         },
                     );
                 }
-                if m_accent {
+                if m_font {
                     let cur_scale = match ui_cfg.font_scale.as_str() {
+                        "xs" => "xs",
                         "compact" => "compact",
                         "comfortable" => "comfortable",
+                        "xl" => "xl",
+                        "xxl" => "xxl",
                         _ => "default",
                     };
                     setting_row_item(
                         ui,
                         p,
-                        "Text Scale",
-                        "Adjust base font density across Chat and Stage.",
+                        "Interface Font Size",
+                        &format!("Base UI & chat font ({:.1} px).", p.base_font_size),
                         true,
                         |ui| {
                             if let Some(next_s) = segmented_control(
@@ -216,12 +238,163 @@ pub(super) fn render_search_results(
                                 "search_scale_seg",
                                 cur_scale,
                                 &[
-                                    ("compact", "Compact"),
-                                    ("default", "Default"),
-                                    ("comfortable", "Comfortable"),
+                                    ("xs", "XS"),
+                                    ("compact", "S"),
+                                    ("default", "M"),
+                                    ("comfortable", "L"),
+                                    ("xl", "XL"),
+                                    ("xxl", "2XL"),
                                 ],
                             ) {
                                 ui_cfg.font_scale = next_s.into();
+                                ui_changed = true;
+                            }
+                        },
+                    );
+
+                    let cur_code = match ui_cfg.code_font_scale.as_str() {
+                        "xs" => "xs",
+                        "small" => "small",
+                        "large" => "large",
+                        "xl" => "xl",
+                        _ => "default",
+                    };
+                    setting_row_item(
+                        ui,
+                        p,
+                        "Code & Monospace Size",
+                        &format!("Code blocks, diffs & editor ({:.1} px).", p.code_font_size),
+                        true,
+                        |ui| {
+                            if let Some(next_code) = segmented_control(
+                                ui,
+                                p,
+                                "search_code_scale_seg",
+                                cur_code,
+                                &[
+                                    ("xs", "XS"),
+                                    ("small", "S"),
+                                    ("default", "M"),
+                                    ("large", "L"),
+                                    ("xl", "XL"),
+                                ],
+                            ) {
+                                ui_cfg.code_font_scale = next_code.into();
+                                ui_changed = true;
+                            }
+                        },
+                    );
+                }
+                if m_layout {
+                    let cur_glow = match ui_cfg.ambient_glow.as_str() {
+                        "off" => "off",
+                        "vibrant" => "vibrant",
+                        _ => "subtle",
+                    };
+                    setting_row_item(
+                        ui,
+                        p,
+                        "Ambient Glow",
+                        "Control the top accent halo behind the workspace canvas.",
+                        true,
+                        |ui| {
+                            if let Some(next_glow) = segmented_control(
+                                ui,
+                                p,
+                                "search_glow_seg",
+                                cur_glow,
+                                &[("off", "Off"), ("subtle", "Subtle"), ("vibrant", "Vibrant")],
+                            ) {
+                                ui_cfg.ambient_glow = next_glow.into();
+                                ui_changed = true;
+                            }
+                        },
+                    );
+
+                    let cur_density = match ui_cfg.ui_density.as_str() {
+                        "compact" => "compact",
+                        "spacious" => "spacious",
+                        _ => "balanced",
+                    };
+                    setting_row_item(
+                        ui,
+                        p,
+                        "Interface Density",
+                        "Adjust spacing and button padding across panels.",
+                        true,
+                        |ui| {
+                            if let Some(next_d) = segmented_control(
+                                ui,
+                                p,
+                                "search_density_seg",
+                                cur_density,
+                                &[
+                                    ("compact", "Compact"),
+                                    ("balanced", "Balanced"),
+                                    ("spacious", "Spacious"),
+                                ],
+                            ) {
+                                ui_cfg.ui_density = next_d.into();
+                                ui_changed = true;
+                            }
+                        },
+                    );
+
+                    let cur_corners = match ui_cfg.corner_style.as_str() {
+                        "sharp" => "sharp",
+                        "soft" => "soft",
+                        _ => "rounded",
+                    };
+                    setting_row_item(
+                        ui,
+                        p,
+                        "Corner Style",
+                        "Shape of cards, inputs, and controls.",
+                        true,
+                        |ui| {
+                            if let Some(next_c) = segmented_control(
+                                ui,
+                                p,
+                                "search_corners_seg",
+                                cur_corners,
+                                &[
+                                    ("sharp", "Sharp"),
+                                    ("rounded", "Rounded"),
+                                    ("soft", "Soft"),
+                                ],
+                            ) {
+                                ui_cfg.corner_style = next_c.into();
+                                ui_changed = true;
+                            }
+                        },
+                    );
+
+                    let cur_width = match ui_cfg.chat_width.as_str() {
+                        "narrow" => "narrow",
+                        "wide" => "wide",
+                        "full" => "full",
+                        _ => "standard",
+                    };
+                    setting_row_item(
+                        ui,
+                        p,
+                        "Chat Column Width",
+                        "Maximum reading width of messages and composer.",
+                        true,
+                        |ui| {
+                            if let Some(next_w) = segmented_control(
+                                ui,
+                                p,
+                                "search_chat_width_seg",
+                                cur_width,
+                                &[
+                                    ("narrow", "Narrow"),
+                                    ("standard", "Standard"),
+                                    ("wide", "Wide"),
+                                    ("full", "Full"),
+                                ],
+                            ) {
+                                ui_cfg.chat_width = next_w.into();
                                 ui_changed = true;
                             }
                         },

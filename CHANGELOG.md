@@ -4,6 +4,26 @@ All notable changes to **Cinder** are documented in this file.
 
 ---
 
+## [0.11.0] — Polish, Speed & Ergonomics — 2026-12-02
+
+### Architecture & Performance
+- **Cohesive Module Splits & Compiled Regexes:** Split `harness-tools` (`shell.rs`, `web.rs`), `harness-models` (`hardware.rs`, `vram.rs`, `vault_scan.rs`, `downloads.rs`, `server.rs`), `harness-core` (`prompt_builder.rs`, `agent_loop.rs`, `turn.rs`), `cinder-gui/src/backend/` (`mod.rs`, `snapshot.rs`, `chat_ops.rs`, `workspace_ops.rs`, `forge_ops.rs`), and `cinder-gui/src/markdown/` (`mod.rs`, `math.rs`, `highlight.rs`), and moved web/PDF regexes to `std::sync::OnceLock`.
+- **`Arc`-Backed Snapshots, Half-Eviction Caches & Off-Thread Attachments:** Wrapped heavy `UiSnapshot` collections (`vault`, `workspace_tree`, `cloud_catalog`, `toolchains`, `plugins_catalog`, `project_deps`) in `Arc<...>`, replaced full `.clear()` cache resets in `MD_AST_CACHE` and `CODE_JOB_CACHE` with oldest-half LRU eviction (`last_used: u64`), and moved external attachment reads/PDF extraction/image encoding onto `tokio::task::spawn_blocking` via `BackendEvent::AttachmentsIngested`.
+
+### Providers & Hardware Telemetry
+- **Adaptive Timeouts & OpenRouter Pricing:** Added request-aware timeouts (`120s` local, `(120s, 90s)` reasoning cloud, `(60s, 45s)` fast cloud), parsed OpenRouter per-token pricing (`prompt_price_per_token`, `completion_price_per_token`), and wired mid-stream live throughput updates (`update_activity_stream_metrics`) across SSE, Ollama loopback, OpenAI-compatible, Anthropic, and Gemini providers.
+- **Live VRAM History & Apple Silicon `vm_stat`:** Added 60-sample rolling `vram_history` updates in `BackendHandle` and Apple Silicon `vm_stat` unified memory usage parsing (`parse_macos_vm_stat_used_mb`).
+
+### Chat, Composer & Token/Spend Monitor UX
+- **Smart Auto-Scroll, Drafts & Prompt History:** Added non-fighting smart auto-follow with a floating `↓ Latest` pill, per-session draft & attachment preservation (`sync_session_draft`), single-line `ArrowUp`/`ArrowDown` prompt history, and focus-aware `Ctrl+F` in-thread search with match highlighting & navigation.
+- **Branching, Export & Handoff:** Added `fork_session_at_message`, message bubble `Fork`, `Export .md`, fixed `Retry` / `Retry Turn` elapsed timer initialization (`turn_started_at`), and added a dismissible Cloud→Local `≥75%` context handoff banner (`Compact Context` / `Fork Fresh`).
+- **Favorites, Keyboard Navigation & Spend Monitor:** Added `★` favorite model pinning + top group + `Ctrl+Shift+M` cycler (`next_favorite_model`), Mode & Model popover keyboard navigation, live session USD spend estimates with configurable soft warning threshold (`session_spend_warn_usd`), and a 60-sample VRAM sparkline.
+
+### Layout Persistence, Sidebar & Editor UX
+- **Persisted Geometry, Sidebar Pin/Archive & Editor Upgrades:** Restored/debounced window geometry, maximized state, and Stage/Sidebar/Terminal split sizes (skipped in demo presets); added sidebar session Pin/Archive + `Archived (N)` filter pill; added clickable `cinder-file://` workspace `file:line` hyperlinks + right-click Open/Reveal/Copy menu, code block `Open in Stage`, dirty-tab close confirmation (`Save & Close / Discard / Cancel`), `# Lines` gutter & `Wrap` toggles, target-line jump, and `Send Selection to Chat` (`@file#Lstart-Lend`).
+
+---
+
 ## [0.10.0] — Hardened & Fast — 2026-12-01
 
 ### Security

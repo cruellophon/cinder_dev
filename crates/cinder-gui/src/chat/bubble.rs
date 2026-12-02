@@ -28,6 +28,29 @@ pub(super) fn render_chat_message_list(
     mark_plan_approved: &mut bool,
 ) {
     let msg_count = sess.messages.len();
+    let find_q_lower = state.chat_find_query.trim().to_ascii_lowercase();
+    let active_find_id: Option<String> = if find_q_lower.is_empty() {
+        None
+    } else {
+        let matches: Vec<&str> = sess
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content.to_ascii_lowercase().contains(&find_q_lower)
+                    || m.thinking
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&find_q_lower))
+            })
+            .map(|m| m.id.as_str())
+            .collect();
+        if matches.is_empty() {
+            None
+        } else {
+            let idx = state.chat_find_match_idx.min(matches.len() - 1);
+            Some(matches[idx].to_string())
+        }
+    };
+
     for (msg_idx, msg) in sess.messages.iter().enumerate() {
         ui.push_id(&msg.id, |ui| {
             let plan_sig = msg.plan_artifact.as_ref().map(|pa| match pa.status {
@@ -46,7 +69,9 @@ pub(super) fn render_chat_message_list(
                 plan_sig,
             ));
             let is_last_msg = msg_idx + 1 == msg_count;
-            if !is_last_msg {
+            let force_visible_find = active_find_id.as_deref() == Some(msg.id.as_str())
+                || state.chat_find_scroll_to_msg.as_deref() == Some(msg.id.as_str());
+            if !is_last_msg && !force_visible_find {
                 if let Some(cached_h) = ui.data(|d| d.get_temp::<f32>(h_id)) {
                     let cur_y = ui.cursor().top();
                     let clip = ui.clip_rect();
@@ -76,17 +101,38 @@ pub(super) fn render_chat_message_list(
                 })
                 .unwrap_or(false);
 
+            let find_match = !find_q_lower.is_empty()
+                && (msg.content.to_ascii_lowercase().contains(&find_q_lower)
+                    || msg
+                        .thinking
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&find_q_lower)));
+            let is_active_find = active_find_id.as_deref() == Some(msg.id.as_str());
+
+            let find_stroke = if is_active_find {
+                Stroke::new(1.5_f32, p.accent_hot)
+            } else if find_match {
+                Stroke::new(1.0_f32, p.amber.gamma_multiply(0.75))
+            } else {
+                Stroke::NONE
+            };
+
             let msg_frame = if is_user {
                 Frame::new()
                     .fill(p.bg_card)
-                    .stroke(Stroke::NONE)
+                    .stroke(find_stroke)
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(Margin::symmetric(16, 10))
             } else {
                 Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(2, 4))
+                    .fill(if is_active_find {
+                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 14)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(find_stroke)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(4, 4))
             };
 
             let (align_pad, inner_target_w, margin_x) = if is_user {
@@ -654,6 +700,10 @@ pub(super) fn render_chat_message_list(
 
             // Zero-layout-shift floating hover action pill anchored to message edge
             let msg_rect = frame_resp.response.rect;
+            if state.chat_find_scroll_to_msg.as_deref() == Some(msg.id.as_str()) {
+                ui.scroll_to_rect(msg_rect, Some(egui::Align::Center));
+                state.chat_find_scroll_to_msg = None;
+            }
             let scroll_clip = ui.clip_rect();
             let copy_id = ui.make_persistent_id(("chat_msg_copy", &msg.id));
             let copied = is_copied_recently(ctx, copy_id);
@@ -680,21 +730,14 @@ pub(super) fn render_chat_message_list(
                 && (over_msg || over_bar || copied);
 
             if can_show_bar {
-                let anchor_y = (msg_rect.bottom() - 4.0).clamp(
+                let anchor_y = (msg_rect.top() + 2.0).clamp(
                     scroll_clip.top() + 4.0,
                     (scroll_clip.bottom() - 28.0).max(scroll_clip.top() + 4.0),
                 );
-                let (pivot, anchor_pos) = if is_user {
-                    (
-                        egui::Align2::RIGHT_TOP,
-                        egui::pos2(msg_rect.right() - 4.0, anchor_y),
-                    )
-                } else {
-                    (
-                        egui::Align2::LEFT_TOP,
-                        egui::pos2(msg_rect.left() + 2.0, anchor_y),
-                    )
-                };
+                let (pivot, anchor_pos) = (
+                    egui::Align2::RIGHT_TOP,
+                    egui::pos2(msg_rect.right() - 4.0, anchor_y),
+                );
                 let area_resp = egui::Area::new(
                     ui.make_persistent_id(("chat_msg_action_pill", &msg.id)),
                 )
@@ -742,6 +785,18 @@ pub(super) fn render_chat_message_list(
                                     );
                                 }
                                 if !busy {
+                                    if ghost_button(
+                                        ui,
+                                        p,
+                                        egui::RichText::new("Fork").small(),
+                                    )
+                                    .on_hover_text(
+                                        "Branch into a new conversation keeping messages up to here",
+                                    )
+                                    .clicked()
+                                    {
+                                        backend.fork_session_at(sess.id.clone(), msg.id.clone());
+                                    }
                                     if let Some(u_idx) = turn_user_idx {
                                         if ghost_button(
                                             ui,
@@ -754,6 +809,8 @@ pub(super) fn render_chat_message_list(
                                         .clicked()
                                         {
                                             state.is_generating = true;
+                                            state.turn_started_at =
+                                                Some(std::time::Instant::now());
                                             backend.rewind_chat(
                                                 sess.id.clone(),
                                                 u_idx,

@@ -52,7 +52,7 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
 
     // 1. User-selected Vision Sub-Agent model override
     let configured = settings.orchestrator.vision_model_id.trim();
-    if !configured.is_empty() {
+    if !configured.is_empty() && !configured.to_ascii_lowercase().contains(":batch") {
         if configured.starts_with("local::") {
             if ctx
                 .local_models
@@ -72,7 +72,7 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
 
     // 2. Respect the user's active Chat model when it is vision-capable and reachable
     let active_id = settings.active_model_id.trim();
-    if !active_id.is_empty() {
+    if !active_id.is_empty() && !active_id.to_ascii_lowercase().contains(":batch") {
         if active_id.starts_with("local::") {
             if ctx
                 .local_models
@@ -90,16 +90,21 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
         }
     }
 
-    // 3. Reuse already-loaded local model when it already has an active --mmproj projector
-    let srv = ctx.server_mgr.server_status().await;
-    if srv.running && srv.has_mmproj {
-        if let Some(ref loaded_id) = srv.model_id {
-            if ctx
-                .local_models
-                .iter()
-                .any(|m| m.id == *loaded_id && !m.is_embedding)
-            {
-                return Ok(loaded_id.clone());
+    let prefer_cloud_first =
+        allow_cloud && !active_id.is_empty() && !active_id.starts_with("local::");
+
+    // 3. When active model is already local (or offline), reuse already-loaded local model with --mmproj
+    if !prefer_cloud_first {
+        let srv = ctx.server_mgr.server_status().await;
+        if srv.running && srv.has_mmproj {
+            if let Some(ref loaded_id) = srv.model_id {
+                if ctx
+                    .local_models
+                    .iter()
+                    .any(|m| m.id == *loaded_id && !m.is_embedding)
+                {
+                    return Ok(loaded_id.clone());
+                }
             }
         }
     }
@@ -107,7 +112,7 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
     // 4. Consult user's ordered fallback chain for a reachable, free vision-capable model
     for chain_id in &settings.fallback_chain {
         let cid = chain_id.trim();
-        if cid.is_empty() {
+        if cid.is_empty() || cid.to_ascii_lowercase().contains(":batch") {
             continue;
         }
         if cid.starts_with("local::") {
@@ -119,9 +124,13 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
                 return Ok(cid.to_string());
             }
         } else if allow_cloud
-            && catalog
-                .iter()
-                .any(|c| c.id == cid && c.reachable && !c.requires_payment && c.supports_vision)
+            && catalog.iter().any(|c| {
+                c.id == cid
+                    && c.reachable
+                    && !c.requires_payment
+                    && c.supports_vision
+                    && !c.id.to_ascii_lowercase().contains(":batch")
+            })
         {
             return Ok(cid.to_string());
         }
@@ -131,7 +140,12 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
     if allow_cloud {
         let mut cloud_candidates: Vec<_> = catalog
             .iter()
-            .filter(|c| c.reachable && !c.requires_payment && c.supports_vision)
+            .filter(|c| {
+                c.reachable
+                    && !c.requires_payment
+                    && c.supports_vision
+                    && !c.id.to_ascii_lowercase().contains(":batch")
+            })
             .collect();
         cloud_candidates.sort_by_key(|c| {
             let l = c.id.to_ascii_lowercase();
@@ -145,6 +159,22 @@ pub async fn resolve_vision_model(ctx: &HarnessContext<'_>) -> anyhow::Result<St
         });
         if let Some(best_cloud) = cloud_candidates.first() {
             return Ok(best_cloud.id.clone());
+        }
+    }
+
+    // Fallback for cloud sessions if no cloud vision model was reachable: check loaded local --mmproj
+    if prefer_cloud_first {
+        let srv = ctx.server_mgr.server_status().await;
+        if srv.running && srv.has_mmproj {
+            if let Some(ref loaded_id) = srv.model_id {
+                if ctx
+                    .local_models
+                    .iter()
+                    .any(|m| m.id == *loaded_id && !m.is_embedding)
+                {
+                    return Ok(loaded_id.clone());
+                }
+            }
         }
     }
 
@@ -300,19 +330,34 @@ pub async fn resolve_research_model(
     caller_model_id: &str,
     prefer_cloud: bool,
 ) -> String {
+    let settings = ctx.store.snapshot().await.settings;
+    let (catalog, _) = ctx.store.build_cloud_catalog_and_quotas().await;
+    let free_only = settings.outsource_free_only;
+    let allow_entry = |c: &harness_store::ModelCatalogEntry| {
+        c.reachable && !c.requires_payment && (!free_only || !c.is_paid_model())
+    };
+
+    // 1. Honor explicit Research Sub-Agent model pin if configured.
+    let explicit = settings.orchestrator.research_model_id.trim();
+    if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("auto") {
+        if explicit.starts_with("local::") {
+            return explicit.to_string();
+        }
+        if ctx.gate.mode() == PrivacyMode::Hybrid
+            && catalog.iter().any(|c| c.id == explicit && allow_entry(c))
+        {
+            return explicit.to_string();
+        }
+    }
+
     if ctx.gate.mode() == PrivacyMode::Hybrid
         && (caller_model_id.starts_with("local::") || prefer_cloud)
     {
-        let settings = ctx.store.snapshot().await.settings;
-        let (catalog, _) = ctx.store.build_cloud_catalog_and_quotas().await;
-
         let configured = settings.orchestrator.planner_model_id.trim();
         if !configured.is_empty()
             && !configured.eq_ignore_ascii_case("auto")
             && !configured.starts_with("local::")
-            && catalog
-                .iter()
-                .any(|c| c.id == configured && c.reachable && !c.requires_payment)
+            && catalog.iter().any(|c| c.id == configured && allow_entry(c))
         {
             return configured.to_string();
         }
@@ -321,9 +366,7 @@ pub async fn resolve_research_model(
             let cid = chain_id.trim();
             if !cid.is_empty()
                 && !cid.starts_with("local::")
-                && catalog
-                    .iter()
-                    .any(|c| c.id == cid && c.reachable && !c.requires_payment)
+                && catalog.iter().any(|c| c.id == cid && allow_entry(c))
             {
                 return cid.to_string();
             }
@@ -331,7 +374,7 @@ pub async fn resolve_research_model(
 
         let mut cloud_candidates: Vec<_> = catalog
             .iter()
-            .filter(|c| c.reachable && !c.requires_payment && !c.id.starts_with("local::"))
+            .filter(|c| !c.id.starts_with("local::") && allow_entry(c))
             .collect();
         cloud_candidates.sort_by_key(|c| {
             let l = c.id.to_ascii_lowercase();
@@ -354,16 +397,52 @@ pub async fn resolve_research_model(
 }
 
 /// Choose the model for `delegate_expert`: in Hybrid Mode, pick a tier-matched Expert cloud
-/// model (Pro / Sonnet / non-lite Flash fallback) respecting remaining quota headroom.
+/// model (Pro / Sonnet / non-lite Flash fallback) respecting remaining quota headroom and
+/// preferring a model distinct from `caller_model_id` so the same model does not talk to itself.
 pub async fn resolve_expert_model(
     ctx: &HarnessContext<'_>,
     caller_model_id: &str,
 ) -> String {
+    let settings = ctx.store.snapshot().await.settings;
+    let (catalog, quotas) = ctx.store.build_cloud_catalog_and_quotas().await;
+    let free_only = settings.outsource_free_only;
+
+    // 1. Honor explicit Expert Sub-Agent model pin if configured.
+    let explicit = settings.orchestrator.expert_model_id.trim();
+    if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("auto") {
+        if explicit.starts_with("local::") {
+            return explicit.to_string();
+        }
+        if ctx.gate.mode() == PrivacyMode::Hybrid
+            && catalog
+                .iter()
+                .any(|c| c.id == explicit && c.reachable && (!free_only || !c.is_paid_model()))
+        {
+            return explicit.to_string();
+        }
+    }
+
     if ctx.gate.mode() == PrivacyMode::Hybrid {
-        let settings = ctx.store.snapshot().await.settings;
-        let (catalog, quotas) = ctx.store.build_cloud_catalog_and_quotas().await;
+        let filtered_catalog: Vec<_> = if free_only {
+            catalog
+                .iter()
+                .filter(|c| !c.is_paid_model())
+                .cloned()
+                .collect()
+        } else {
+            catalog
+        };
+        if let Some(best_distinct) = crate::router::select_tier_cloud_model_excluding(
+            &filtered_catalog,
+            &quotas,
+            &settings.fallback_chain,
+            crate::router::CloudTier::Expert,
+            Some(caller_model_id),
+        ) {
+            return best_distinct;
+        }
         if let Some(best) = crate::router::select_tier_cloud_model(
-            &catalog,
+            &filtered_catalog,
             &quotas,
             &settings.fallback_chain,
             crate::router::CloudTier::Expert,
@@ -402,6 +481,13 @@ pub async fn run_research_subagent(
     ))
 }
 
+fn is_unsupported_endpoint_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("404")
+        || lower.contains("cannot be used with the chat/completions")
+        || lower.contains("not found")
+}
+
 pub async fn run_expert_subagent(
     ctx: &HarnessContext<'_>,
     session_id: &str,
@@ -417,7 +503,7 @@ pub async fn run_expert_subagent(
     } else {
         format!("{task}\n\nProvided context:\n{}", extra_context.trim())
     };
-    let (actual_model, final_summary) = run_readonly_subagent_loop(
+    let loop_res = run_readonly_subagent_loop(
         ctx,
         session_id,
         workspace_root,
@@ -428,7 +514,42 @@ pub async fn run_expert_subagent(
         false,
         true,
     )
-    .await?;
+    .await;
+
+    let (actual_model, final_summary) = match loop_res {
+        Ok(res) => res,
+        Err(first_err)
+            if !target_model.starts_with("local::")
+                && is_unsupported_endpoint_error(&first_err.to_string()) =>
+        {
+            tracing::warn!(
+                model = %target_model,
+                error = %first_err,
+                "Blocking unsupported expert sub-agent model and retrying fallback"
+            );
+            let _ = ctx
+                .store
+                .mark_model_blocked(&target_model, "endpoint_unsupported")
+                .await;
+            let retry_model = resolve_expert_model(ctx, caller_model_id).await;
+            if retry_model == target_model {
+                return Err(first_err);
+            }
+            run_readonly_subagent_loop(
+                ctx,
+                session_id,
+                workspace_root,
+                &retry_model,
+                &prompt,
+                focus_paths,
+                "Expert Sub-Agent",
+                false,
+                true,
+            )
+            .await?
+        }
+        Err(err) => return Err(err),
+    };
     Ok((
         format!("[Expert Sub-Agent · {actual_model}]\n{final_summary}"),
         actual_model,

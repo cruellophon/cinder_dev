@@ -107,17 +107,28 @@ pub(crate) async fn complete_ollama_loopback(
         body["tools"] = Value::Array(tools);
     }
 
-    let resp = gate
+    let (first_byte_timeout, chunk_stall_timeout) =
+        crate::adaptive_timeouts_for_request(&req.model_id, true);
+    let http_req = gate
         .request(Method::POST, &url, "local_ollama_inference")?
-        .json(&body)
-        .send()
-        .await?;
+        .json(&body);
+    let resp = tokio::time::timeout(first_byte_timeout, http_req.send())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Local Ollama request timed out after {}s for model '{}'",
+                first_byte_timeout.as_secs(),
+                req.model_id
+            )
+        })??;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         anyhow::bail!("Local Ollama returned {status}: {text}");
     }
 
+    let stream_start = Instant::now();
+    let mut saw_any_chunk = false;
     let mut raw_content = String::new();
     let mut raw_thinking = String::new();
     let mut tool_calls = Vec::new();
@@ -188,8 +199,44 @@ pub(crate) async fn complete_ollama_loopback(
         updated
     };
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+    loop {
+        let active_timeout = if saw_any_chunk {
+            chunk_stall_timeout
+        } else {
+            first_byte_timeout
+        };
+        let next_item = tokio::time::timeout(active_timeout, stream.next())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Local Ollama stream timed out after {}s for model '{}'",
+                    active_timeout.as_secs(),
+                    req.model_id
+                )
+            })?;
+        let Some(chunk) = next_item else {
+            break;
+        };
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                if !raw_content.trim().is_empty()
+                    || !raw_thinking.trim().is_empty()
+                    || !tool_calls.is_empty()
+                {
+                    tracing::warn!(
+                        error = %e,
+                        model = %req.model_id,
+                        content_len = raw_content.len(),
+                        tool_calls = tool_calls.len(),
+                        "Local Ollama stream ended early with decode error; salvaging partial generation"
+                    );
+                    break;
+                }
+                return Err(e.into());
+            }
+        };
+        saw_any_chunk = true;
         buf.extend_from_slice(&chunk);
         let mut any_delta = false;
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
@@ -220,8 +267,14 @@ pub(crate) async fn complete_ollama_loopback(
                 (false, None) => raw_thinking.clone(),
                 (true, None) => String::new(),
             };
+            let est_comp_tok = if completion_tokens > 0 {
+                completion_tokens
+            } else {
+                ((clean_so_far.len() + combined_th.len()) / 4).max(1) as u64
+            };
+            let live_tps = est_comp_tok as f32 / stream_start.elapsed().as_secs_f32().max(0.2);
             store
-                .update_activity_deltas(&combined_th, clean_preview)
+                .update_activity_stream_metrics(&combined_th, clean_preview, est_comp_tok, live_tps)
                 .await;
             last_flush = Instant::now();
         }
@@ -239,6 +292,26 @@ pub(crate) async fn complete_ollama_loopback(
             &mut eval_duration_ns,
             &mut prompt_eval_duration_ns,
         );
+    }
+
+    if saw_any_chunk {
+        let (clean_so_far, tag_th) = extract_think_tags_streaming(&raw_content);
+        let clean_preview = strip_live_inline_tool_markup(&clean_so_far);
+        let combined_th = match (raw_thinking.trim().is_empty(), tag_th) {
+            (true, Some(t)) => t,
+            (false, Some(t)) => format!("{}\n\n{t}", raw_thinking.trim()),
+            (false, None) => raw_thinking.clone(),
+            (true, None) => String::new(),
+        };
+        let est_comp_tok = if completion_tokens > 0 {
+            completion_tokens
+        } else {
+            ((clean_so_far.len() + combined_th.len()) / 4).max(1) as u64
+        };
+        let live_tps = est_comp_tok as f32 / stream_start.elapsed().as_secs_f32().max(0.2);
+        store
+            .update_activity_stream_metrics(&combined_th, clean_preview, est_comp_tok, live_tps)
+            .await;
     }
 
     let (mut clean_content, tag_thinking) = extract_think_tags(&raw_content);
@@ -569,13 +642,16 @@ impl OpenAiStreamAccumulator {
 pub(crate) async fn drive_sse_stream(
     resp: reqwest::Response,
     store: &CinderStore,
-    stall_timeout: Duration,
+    first_byte_timeout: Duration,
+    chunk_stall_timeout: Duration,
     label: &str,
     model_id: &str,
     mut apply_event: impl FnMut(&Value, &mut String, &mut String) -> bool,
 ) -> anyhow::Result<Option<Value>> {
+    let stream_start = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
     let mut raw_body: Vec<u8> = Vec::new();
+    let mut saw_any_chunk = false;
     let mut saw_sse_data = false;
     let mut last_flush = Instant::now();
     let mut stream = resp.bytes_stream();
@@ -583,18 +659,40 @@ pub(crate) async fn drive_sse_stream(
     let mut latest_text = String::new();
 
     loop {
-        let next_item = tokio::time::timeout(stall_timeout, stream.next())
+        let active_timeout = if saw_any_chunk {
+            chunk_stall_timeout
+        } else {
+            first_byte_timeout
+        };
+        let next_item = tokio::time::timeout(active_timeout, stream.next())
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
                     "{label} timed out after {}s for model '{model_id}'",
-                    stall_timeout.as_secs()
+                    active_timeout.as_secs()
                 )
             })?;
         let Some(chunk) = next_item else {
             break;
         };
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                if saw_sse_data
+                    && (!latest_text.trim().is_empty() || !latest_thought.trim().is_empty())
+                {
+                    tracing::warn!(
+                        error = %e,
+                        model = %model_id,
+                        text_len = latest_text.len(),
+                        "SSE stream ended early with decode error; salvaging partial generation"
+                    );
+                    break;
+                }
+                return Err(e.into());
+            }
+        };
+        saw_any_chunk = true;
         if !saw_sse_data {
             raw_body.extend_from_slice(&chunk);
         }
@@ -624,8 +722,10 @@ pub(crate) async fn drive_sse_stream(
 
         if any_delta && last_flush.elapsed() >= Duration::from_millis(45) {
             let clean_preview = strip_live_inline_tool_markup(&latest_text);
+            let est_comp_tok = ((latest_text.len() + latest_thought.len()) / 4).max(1) as u64;
+            let live_tps = est_comp_tok as f32 / stream_start.elapsed().as_secs_f32().max(0.2);
             store
-                .update_activity_deltas(&latest_thought, clean_preview)
+                .update_activity_stream_metrics(&latest_thought, clean_preview, est_comp_tok, live_tps)
                 .await;
             last_flush = Instant::now();
         }
@@ -653,8 +753,10 @@ pub(crate) async fn drive_sse_stream(
 
     if saw_sse_data {
         let clean_preview = strip_live_inline_tool_markup(&latest_text);
+        let est_comp_tok = ((latest_text.len() + latest_thought.len()) / 4).max(1) as u64;
+        let live_tps = est_comp_tok as f32 / stream_start.elapsed().as_secs_f32().max(0.2);
         store
-            .update_activity_deltas(&latest_thought, clean_preview)
+            .update_activity_stream_metrics(&latest_thought, clean_preview, est_comp_tok, live_tps)
             .await;
     }
 
@@ -796,17 +898,14 @@ pub(crate) async fn complete_openai_compat_with_headers(
         http_req = http_req.bearer_auth(tok);
     }
 
-    let stall_timeout = if purpose == "local_inference" {
-        Duration::from_secs(120)
-    } else {
-        Duration::from_secs(45)
-    };
-    let resp = tokio::time::timeout(stall_timeout, http_req.send())
+    let (first_byte_timeout, chunk_stall_timeout) =
+        crate::adaptive_timeouts_for_request(&req.model_id, purpose == "local_inference");
+    let resp = tokio::time::timeout(first_byte_timeout, http_req.send())
         .await
         .map_err(|_| {
             anyhow::anyhow!(
                 "Endpoint {url} request timed out after {}s for model '{}'",
-                stall_timeout.as_secs(),
+                first_byte_timeout.as_secs(),
                 req.model_id
             )
         })??;
@@ -821,7 +920,8 @@ pub(crate) async fn complete_openai_compat_with_headers(
     if let Some(non_sse_val) = drive_sse_stream(
         resp,
         store,
-        stall_timeout,
+        first_byte_timeout,
+        chunk_stall_timeout,
         &format!("Endpoint {url} stream"),
         &req.model_id,
         |val, out_th, out_txt| {

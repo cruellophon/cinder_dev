@@ -3,7 +3,7 @@ use crate::backend::{BackendHandle, KeysPatch};
 use crate::icons::Icon;
 use crate::theme::{
     badge, danger_button, empty_state_block, ghost_button, input_frame, primary_button,
-    secondary_button, segmented_control, setting_group, CinderPalette,
+    secondary_button, secondary_button_with_icon, segmented_control, setting_group, CinderPalette,
 };
 use harness_models::{assess_oom_risk, DownloadStatus, FitTier, OomRiskLevel, VramFitAssessment};
 use harness_store::{ModelQuotaSnapshot, ProviderKind, QuotaTier};
@@ -1300,7 +1300,15 @@ pub(crate) fn render_quotas_tab(
                     if primary_button(ui, p, "Probe All Providers").clicked() {
                         backend.save_keys(KeysPatch::default(), true);
                     }
-                    if secondary_button(ui, p, "API Keys & Aliases →").clicked() {
+                    if secondary_button_with_icon(
+                        ui,
+                        p,
+                        "API Keys & Aliases",
+                        Icon::ArrowRight,
+                        true,
+                    )
+                    .clicked()
+                    {
                         state.models_sub_tab = ModelsSubTab::Providers;
                     }
                 });

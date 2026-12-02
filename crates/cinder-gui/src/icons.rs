@@ -33,6 +33,7 @@ pub enum Icon {
     ArrowLeft,
     ArrowRight,
     ArrowUp,
+    ArrowDown,
     Stop,
     NewFile,
     NewFolder,
@@ -308,19 +309,32 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(egui::Shape::line(arc_pts, stroke));
         }
         Icon::ArrowLeft => {
-            painter.line_segment([p(0.30, 0.0), p(-0.28, 0.0)], stroke);
-            painter.line_segment([p(-0.04, -0.22), p(-0.28, 0.0)], stroke);
-            painter.line_segment([p(-0.28, 0.0), p(-0.04, 0.22)], stroke);
+            painter.line_segment([p(0.32, 0.0), p(-0.28, 0.0)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(-0.04, -0.24), p(-0.30, 0.0), p(-0.04, 0.24)],
+                stroke,
+            ));
         }
         Icon::ArrowRight => {
-            painter.line_segment([p(-0.30, 0.0), p(0.28, 0.0)], stroke);
-            painter.line_segment([p(0.04, -0.22), p(0.28, 0.0)], stroke);
-            painter.line_segment([p(0.28, 0.0), p(0.04, 0.22)], stroke);
+            painter.line_segment([p(-0.32, 0.0), p(0.28, 0.0)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(0.04, -0.24), p(0.30, 0.0), p(0.04, 0.24)],
+                stroke,
+            ));
         }
         Icon::ArrowUp => {
-            painter.line_segment([p(0.0, 0.30), p(0.0, -0.28)], stroke);
-            painter.line_segment([p(-0.22, -0.05), p(0.0, -0.28)], stroke);
-            painter.line_segment([p(0.0, -0.28), p(0.22, -0.05)], stroke);
+            painter.line_segment([p(0.0, 0.32), p(0.0, -0.28)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(-0.24, -0.04), p(0.0, -0.30), p(0.24, -0.04)],
+                stroke,
+            ));
+        }
+        Icon::ArrowDown => {
+            painter.line_segment([p(0.0, -0.32), p(0.0, 0.28)], stroke);
+            painter.add(egui::Shape::line(
+                vec![p(-0.24, 0.04), p(0.0, 0.30), p(0.24, 0.04)],
+                stroke,
+            ));
         }
         Icon::Stop => {
             let sq = Rect::from_center_size(c, egui::vec2(s * 0.48, s * 0.48));

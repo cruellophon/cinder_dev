@@ -1,8 +1,9 @@
 use crate::app_state::{fmt_bytes, GuiState, ModelsSubTab};
 use crate::backend::{BackendHandle, FolderPickTarget, KeysPatch, UiSnapshot};
+use crate::icons::{icon_button, Icon};
 use crate::theme::{
-    badge, input_frame, primary_button, secondary_button, segmented_control, setting_group,
-    setting_row_item, toggle_switch, CinderPalette,
+    badge, inline_icon, input_frame, primary_button, secondary_button, secondary_button_with_icon,
+    segmented_control, setting_group, setting_row_item, toggle_switch, CinderPalette,
 };
 use egui::{Color32, Stroke};
 use harness_store::{CloudOutsourcingPolicy, FallbackPolicy};
@@ -113,6 +114,170 @@ pub(super) fn render_models_section(
                 },
             );
 
+            setting_row_item(
+                ui,
+                p,
+                "Session spend warning (USD)",
+                "Optional soft USD warning threshold shown in the Token Monitor for paid API sessions (leave blank to disable).",
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        input_frame(p, false).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.spend_warn_draft)
+                                    .hint_text("e.g. 1.00")
+                                    .desired_width(86.0)
+                                    .frame(false),
+                            );
+                        });
+                        if secondary_button(ui, p, "Set").clicked() {
+                            let raw = state.spend_warn_draft.trim();
+                            if raw.is_empty() {
+                                backend.set_session_spend_warn(None);
+                                state.set_toast("Cleared session spend warning limit.", false);
+                            } else if let Ok(v) = raw.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    backend.set_session_spend_warn(Some(v));
+                                    state.set_toast(
+                                        format!("Session spend warning set to ${v:.2}."),
+                                        false,
+                                    );
+                                } else {
+                                    state.set_toast("Enter a positive USD amount.", true);
+                                }
+                            } else {
+                                state.set_toast("Invalid USD amount.", true);
+                            }
+                        }
+                        if snap.settings.session_spend_warn_usd.is_some()
+                            && secondary_button(ui, p, "Clear").clicked()
+                        {
+                            state.spend_warn_draft.clear();
+                            backend.set_session_spend_warn(None);
+                        }
+                    });
+                },
+            );
+
+            setting_row_item(
+                ui,
+                p,
+                "Free / local outsourcing only",
+                "Prevent auto-outsourcing and sub-agents from selecting paid cloud or OpenRouter models.",
+                true,
+                |ui| {
+                    let mut free_only = snap.settings.outsource_free_only;
+                    if toggle_switch(ui, p, &mut free_only).changed() {
+                        backend.update_settings(move |s| {
+                            s.outsource_free_only = free_only;
+                        });
+                    }
+                },
+            );
+
+            setting_row_item(
+                ui,
+                p,
+                "Hard session spend cap (USD)",
+                "Blocks paid cloud/OpenRouter turns and paid auto-outsourcing once estimated session spend reaches this limit.",
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        input_frame(p, false).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.hard_budget_draft)
+                                    .hint_text("e.g. 2.50")
+                                    .desired_width(86.0)
+                                    .frame(false),
+                            );
+                        });
+                        if secondary_button(ui, p, "Set").clicked() {
+                            let raw = state.hard_budget_draft.trim();
+                            if raw.is_empty() {
+                                backend.update_settings(|s| s.hard_budget_cap_usd = None);
+                                state.set_toast("Cleared hard session spend cap.", false);
+                            } else if let Ok(v) = raw.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    backend.update_settings(move |s| s.hard_budget_cap_usd = Some(v));
+                                    state.set_toast(
+                                        format!("Hard session spend cap set to ${v:.2}."),
+                                        false,
+                                    );
+                                } else {
+                                    state.set_toast("Enter a positive USD cap.", true);
+                                }
+                            } else {
+                                state.set_toast("Invalid USD amount.", true);
+                            }
+                        }
+                        if snap.settings.hard_budget_cap_usd.is_some()
+                            && secondary_button(ui, p, "Clear").clicked()
+                        {
+                            state.hard_budget_draft.clear();
+                            backend.update_settings(|s| s.hard_budget_cap_usd = None);
+                        }
+                    });
+                },
+            );
+
+            setting_row_item(
+                ui,
+                p,
+                "Session token budget",
+                "Optional per-session token ceiling (e.g. 250000 or 250k). Disables cloud auto-outsourcing and warns in Token Monitor once exceeded.",
+                true,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        input_frame(p, false).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.token_budget_draft)
+                                    .hint_text("e.g. 250k")
+                                    .desired_width(86.0)
+                                    .frame(false),
+                            );
+                        });
+                        if secondary_button(ui, p, "Set").clicked() {
+                            let raw = state.token_budget_draft.trim().to_ascii_lowercase();
+                            if raw.is_empty() {
+                                backend.update_settings(|s| s.session_token_budget = None);
+                                state.set_toast("Cleared session token budget.", false);
+                            } else {
+                                let parsed = if let Some(n) = raw.strip_suffix('k') {
+                                    n.trim().parse::<f64>().ok().map(|v| (v * 1000.0) as u64)
+                                } else if let Some(n) = raw.strip_suffix('m') {
+                                    n.trim().parse::<f64>().ok().map(|v| (v * 1_000_000.0) as u64)
+                                } else {
+                                    raw.parse::<u64>().ok()
+                                };
+                                match parsed {
+                                    Some(tok) if tok > 0 => {
+                                        backend.update_settings(move |s| {
+                                            s.session_token_budget = Some(tok);
+                                        });
+                                        state.set_toast(
+                                            format!("Session token budget set to {tok} tokens."),
+                                            false,
+                                        );
+                                    }
+                                    _ => {
+                                        state.set_toast("Enter a positive token count (e.g. 250k).", true);
+                                    }
+                                }
+                            }
+                        }
+                        if snap.settings.session_token_budget.is_some()
+                            && secondary_button(ui, p, "Clear").clicked()
+                        {
+                            state.token_budget_draft.clear();
+                            backend.update_settings(|s| s.session_token_budget = None);
+                        }
+                    });
+                },
+            );
+
             if cur_policy != FallbackPolicy::Strict {
                 ui.add_space(6.0);
                 ui.label(
@@ -163,23 +328,38 @@ pub(super) fn render_models_section(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if secondary_button(ui, p, "×")
-                                            .on_hover_text("Remove from fallback chain")
-                                            .clicked()
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            Icon::Close,
+                                            false,
+                                            "Remove from fallback chain",
+                                        )
+                                        .clicked()
                                         {
                                             chain_action = Some((idx, "remove"));
                                         }
                                         if idx + 1 < chain_len
-                                            && secondary_button(ui, p, "↓")
-                                                .on_hover_text("Move lower")
-                                                .clicked()
+                                            && icon_button(
+                                                ui,
+                                                p,
+                                                Icon::ArrowDown,
+                                                false,
+                                                "Move lower",
+                                            )
+                                            .clicked()
                                         {
                                             chain_action = Some((idx, "down"));
                                         }
                                         if idx > 0
-                                            && secondary_button(ui, p, "↑")
-                                                .on_hover_text("Move higher")
-                                                .clicked()
+                                            && icon_button(
+                                                ui,
+                                                p,
+                                                Icon::ArrowUp,
+                                                false,
+                                                "Move higher",
+                                            )
+                                            .clicked()
                                         {
                                             chain_action = Some((idx, "up"));
                                         }
@@ -426,7 +606,9 @@ pub(super) fn render_models_section(
                     backend.save_keys(build_keys_patch(state), true);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if secondary_button(ui, p, "View Quotas →").clicked() {
+                    if secondary_button_with_icon(ui, p, "View Quotas", Icon::ArrowRight, true)
+                        .clicked()
+                    {
                         state.models_sub_tab = ModelsSubTab::Quotas;
                     }
                 });
@@ -546,7 +728,7 @@ pub(super) fn render_models_section(
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(canonical).strong().color(p.text));
-                                    ui.label(egui::RichText::new("→").color(p.muted));
+                                    inline_icon(ui, Icon::ArrowRight, 13.0, p.muted);
                                     ui.label(
                                         egui::RichText::new(alias)
                                             .strong()
